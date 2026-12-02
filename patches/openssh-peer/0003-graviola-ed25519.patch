@@ -1,0 +1,23 @@
+--- a/Makefile.in
++++ b/Makefile.in
+@@ -101,7 +101,7 @@
+ 	msg.o dns.o entropy.o gss-genr.o umac.o umac128.o \
+ 	poly1305.o chacha.o cipher-chachapoly.o cipher-chachapoly-libcrypto.o \
+ 	ssh-ed25519.o digest-openssl.o digest-libc.o \
+-	hmac.o ed25519.o hash.o \
++	hmac.o graviola-ed25519.o hash.o \
+ 	kex.o kex-names.o kexdh.o kexgex.o kexecdh.o kexc25519.o \
+ 	kexgexc.o kexgexs.o \
+ 	kexsntrup761x25519.o kexmlkem768x25519.o sntrup761.o kexgen.o \
+--- a/ssh-ed25519.c
++++ b/ssh-ed25519.c
+@@ -84,7 +84,8 @@
+ 	if ((k->ed25519_pk = malloc(ED25519_PK_SZ)) == NULL ||
+ 	    (k->ed25519_sk = malloc(ED25519_SK_SZ)) == NULL)
+ 		return SSH_ERR_ALLOC_FAIL;
+-	crypto_sign_ed25519_keypair(k->ed25519_pk, k->ed25519_sk);
++	if (crypto_sign_ed25519_keypair(k->ed25519_pk, k->ed25519_sk) != 0)
++		return SSH_ERR_INTERNAL_ERROR;
+ 	return 0;
+ }
+ 
