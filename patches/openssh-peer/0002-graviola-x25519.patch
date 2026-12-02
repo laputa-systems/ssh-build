@@ -1,0 +1,46 @@
+--- a/Makefile.in
++++ b/Makefile.in
+@@ -99,7 +99,6 @@
+ 	monitor_fdpass.o rijndael.o ssh-ecdsa.o ssh-ecdsa-sk.o \
+ 	ssh-ed25519-sk.o ssh-rsa.o dh.o \
+ 	msg.o dns.o entropy.o gss-genr.o umac.o umac128.o \
+-	smult_curve25519_ref.o \
+ 	poly1305.o chacha.o cipher-chachapoly.o cipher-chachapoly-libcrypto.o \
+ 	ssh-ed25519.o digest-openssl.o digest-libc.o \
+ 	hmac.o ed25519.o hash.o \
+--- a/kexc25519.c
++++ b/kexc25519.c
+@@ -40,11 +40,8 @@
+ #include "ssherr.h"
+ #include "ssh2.h"
+ 
+-extern int crypto_scalarmult_curve25519(u_char a[CURVE25519_SIZE],
+-    const u_char b[CURVE25519_SIZE], const u_char c[CURVE25519_SIZE])
+-	__attribute__((__bounded__(__minbytes__, 1, CURVE25519_SIZE)))
+-	__attribute__((__bounded__(__minbytes__, 2, CURVE25519_SIZE)))
+-	__attribute__((__bounded__(__minbytes__, 3, CURVE25519_SIZE)));
++#include "graviola_ssh_ffi.h"
++#include "log.h"
+ 
+ void
+ kexc25519_keygen(u_char key[CURVE25519_SIZE], u_char pub[CURVE25519_SIZE])
+@@ -52,7 +49,8 @@
+ 	static const u_char basepoint[CURVE25519_SIZE] = {9};
+ 
+ 	arc4random_buf(key, CURVE25519_SIZE);
+-	crypto_scalarmult_curve25519(pub, key, basepoint);
++	if (!graviola_ssh_x25519(key, basepoint, pub))
++		fatal("X25519 public key generation failed");
+ }
+ 
+ int
+@@ -63,7 +61,8 @@
+ 	u_char zero[CURVE25519_SIZE];
+ 	int r;
+ 
+-	crypto_scalarmult_curve25519(shared_key, key, pub);
++	if (!graviola_ssh_x25519(key, pub, shared_key))
++		return SSH_ERR_KEY_INVALID_EC_VALUE;
+ 
+ 	/* Check for all-zero shared secret */
+ 	explicit_bzero(zero, CURVE25519_SIZE);
