@@ -7,7 +7,7 @@ OpenSSH 10.6p1 client built `--without-openssl` (macOS arm64, static-musl Linux 
 Graviola-only OxiSH tools (a server with Git and login modes, the interactive `oxish` client, the
 `oxish-sftp` and `oxish-scp` SFTP clients and `oxish-keygen`), shipped as separate `.tar.xz` archives. Users read `README.md`.
 
-The roadmap, [docs/roadmap.md](docs/roadmap.md), holds all current and future work; its Status is the resume point.
+The roadmap, [docs/roadmap.md](docs/roadmap.md), holds current and future work.
 
 ## Commands
 
@@ -45,3 +45,4 @@ SSH_BIN_DIR=... OXISH_BIN_DIR=... sh test/e2e-git.sh                # server end
 | Build, test, pins, packaging, vendoring, fuzzing | `docs/development.md` |
 | Server trust boundary, review findings, limits of the claims | `SECURITY.md` |
 | Running the client or server | `README.md` |
+| Interactive client, login-mode and release phases | `docs/interactive.md` |

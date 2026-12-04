@@ -6,10 +6,12 @@ client for daily interactive use. Laputa consumes ssh-build release archives the
 way it consumes `llvm-prebuilt-musl`: a pinned URL and SHA-256 per
 architecture in a package definition.
 
-Status: plan. Each phase below is a TODO item; a phase is done when its
-acceptance check passes in this repository's verification.
+Status: phases 1 to 5 are implemented and exercised by `test/e2e-interactive.sh`.
+Login mode has not run on Asterinas (SSHB-4). Laputa has not adopted the archive (SSHB-7).
 
-## What exists
+## Starting point
+
+This table records the state before phase 1.
 
 | Piece | Today | Gap |
 |---|---|---|
