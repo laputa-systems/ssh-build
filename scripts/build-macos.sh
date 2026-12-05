@@ -20,9 +20,13 @@ build_dir=$root_dir/.work/build-macos
 dest_dir=$root_dir/dist/ssh/aarch64-apple-darwin/bin
 mkdir -p "$build_dir" "$dest_dir"
 
-if [ ! -f "$build_dir/config.status" ]; then
-    (cd "$build_dir" && "$src_dir/configure" --without-openssl \
+# The fleet CPU floor for macOS arm64; -g -O2 is autoconf's default. A build directory
+# configured with other flags is configured again.
+cflags="-g -O2 -mcpu=apple-m1"
+if [ ! -f "$build_dir/config.status" ] || [ "$(cat "$build_dir/.cflags" 2>/dev/null)" != "$cflags" ]; then
+    (cd "$build_dir" && CFLAGS="$cflags" "$src_dir/configure" --without-openssl \
         --with-mantype=doc --disable-strip)
+    printf '%s\n' "$cflags" > "$build_dir/.cflags"
 fi
 rm -f "$build_dir/sftp.o" "$build_dir/scp.o"
 make -C "$build_dir" -j"$(sysctl -n hw.ncpu)" SSH_PROGRAM=ssh ssh ssh-keygen ssh-agent ssh-add sftp scp

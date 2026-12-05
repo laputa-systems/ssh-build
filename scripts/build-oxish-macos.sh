@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build the Graviola-only OxiSH server and client tools for macOS arm64 into dist/oxish/aarch64-apple-darwin/bin.
-# Pinned nightly from rust-toolchain.toml, locked dependencies, no -march=native.
+# Pinned nightly from rust-toolchain.toml, locked dependencies, the fleet CPU floor (apple-m1), no -march=native.
 set -eu
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
@@ -16,6 +16,7 @@ sh scripts/vendor-oxish.sh verify
 sh scripts/vendor-graviola.sh verify
 
 export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-14.0}
+export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-cpu=apple-m1"
 export CARGO_TARGET_DIR=$root_dir/.work/target-oxish-release
 cargo build --locked --release --manifest-path vendor/oxish/Cargo.toml -p oxish --bins
 export CARGO_TARGET_DIR=$root_dir/.work/target-oxish-client-release
