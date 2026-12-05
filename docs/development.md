@@ -69,7 +69,9 @@ list, to the `cp` lines of `Dockerfile.oxish` and `scripts/build-oxish-macos.sh`
 `test -x` lines of `binaries-oxish` in the `Makefile`.
 
 `Dockerfile.oxish` and `scripts/build-oxish-macos.sh` build `vendor/oxish` and `client/` with the
-same flags (static PIE on Linux, deployment floor 14.0 and ad-hoc signing on macOS) and qualify
+same flags (static PIE on Linux, deployment floor 14.0 and ad-hoc signing on macOS, and the fleet
+CPU floor: `-C target-cpu=x86-64-v3 -C target-feature=+adx,+aes,+pclmulqdq` on x86-64,
+`-C target-feature=+aes,+sha2` on Linux arm64 and `-C target-cpu=apple-m1` on macOS) and qualify
 every executable. `client/Cargo.toml` carries the release profile (fat LTO, one codegen unit,
 stripped); the client keeps `panic = "unwind"` so terminal restoration can run in destructors.
 `build-record.json` names the exact executable set, so a binary dropped into the directory later is

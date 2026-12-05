@@ -72,7 +72,14 @@ COPY client/src /src/client/src
 # An explicit --target keeps these flags off build scripts and proc macros, which must stay dynamic.
 RUN mkdir /opt/unwind-shim && ln -s /opt/laputa/llvm/lib/libunwind.a /opt/unwind-shim/libunwind.a
 ENV RUSTFLAGS="-C target-feature=+crt-static -C relocation-model=pic -C link-self-contained=no -C link-arg=-static-pie -L /opt/unwind-shim"
-RUN triple="$(uname -m)-unknown-linux-musl" \
+# The fleet CPU floor for the build architecture is added to RUSTFLAGS here.
+RUN case "$(uname -m)" in \
+        x86_64) cpu_rustflags='-C target-cpu=x86-64-v3 -C target-feature=+adx,+aes,+pclmulqdq' ;; \
+        aarch64) cpu_rustflags='-C target-feature=+aes,+sha2' ;; \
+        *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;; \
+    esac \
+    && export RUSTFLAGS="$RUSTFLAGS $cpu_rustflags" \
+    && triple="$(uname -m)-unknown-linux-musl" \
     && cargo build --locked --release --target "$triple" --manifest-path vendor/oxish/Cargo.toml -p oxish --bins \
     && cargo build --locked --release --target "$triple" --manifest-path client/Cargo.toml --bins \
     && mkdir /out \

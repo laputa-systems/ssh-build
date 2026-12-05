@@ -43,8 +43,14 @@ WORKDIR /src/openssh-${OPENSSH_VERSION}
 COPY patches/openssh/0001-owned-help-footer.patch /tmp/owned-help-footer.patch
 RUN patch -p1 < /tmp/owned-help-footer.patch
 
+# The fleet CPU floor for the build architecture; -g -O2 is autoconf's default.
 RUN set -eux; \
-    ./configure --without-openssl --with-ldflags="-static-pie" --disable-strip; \
+    case "$(uname -m)" in \
+        x86_64) cpu_cflags='-march=x86-64-v3 -madx -maes -mpclmul' ;; \
+        aarch64) cpu_cflags='-march=armv8-a+crypto' ;; \
+        *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;; \
+    esac; \
+    CFLAGS="-g -O2 $cpu_cflags" ./configure --without-openssl --with-ldflags="-static-pie" --disable-strip; \
     make -j"$(getconf _NPROCESSORS_ONLN)" SSH_PROGRAM=ssh ssh ssh-keygen ssh-agent ssh-add sftp scp; \
     ./ssh -V 2>&1; \
     strip ssh ssh-keygen ssh-agent ssh-add sftp scp; \
