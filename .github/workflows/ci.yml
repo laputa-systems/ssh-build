@@ -43,11 +43,5 @@ jobs:
           sh scripts/vendor-graviola.sh verify
       - name: Graviola is the only crypto provider
         run: sh scripts/check-crypto-graph.sh
-      - name: Server tests
-        env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/.work/target-oxish
-        run: cargo test --locked --manifest-path vendor/oxish/Cargo.toml
-      - name: Key generator tests (OpenSSH interop)
-        env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/.work/target-oxish-client
-        run: cargo test --locked --manifest-path client/Cargo.toml --test keygen
+      - name: Server and key generator tests
+        run: make test
