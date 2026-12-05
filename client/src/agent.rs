@@ -55,7 +55,7 @@ impl Agent {
         let address = SocketAddrUnix::new(socket).map_err(failed)?;
         let started = Instant::now();
         loop {
-            #[cfg(any(target_os = "linux", target_os = "android"))]
+            #[cfg(target_os = "linux")]
             let stream = socket_with(
                 AddressFamily::UNIX,
                 SocketType::STREAM,
@@ -63,7 +63,7 @@ impl Agent {
                 None,
             ).map_err(failed)?;
             // macOS has no SOCK_NONBLOCK or SOCK_CLOEXEC, so both are set right after socket().
-            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            #[cfg(not(target_os = "linux"))]
             let stream = {
                 let stream = socket_with(AddressFamily::UNIX, SocketType::STREAM, SocketFlags::empty(), None).map_err(failed)?;
                 rustix::io::fcntl_setfd(&stream, rustix::io::FdFlags::CLOEXEC).map_err(failed)?;
