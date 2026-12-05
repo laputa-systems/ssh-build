@@ -1,0 +1,148 @@
+--- a/cipher.c
++++ b/cipher.c
+@@ -44,6 +44,9 @@
+ #include <stdio.h>
+ 
+ #include "cipher.h"
++#ifndef WITH_OPENSSL
++#include "graviola_ssh_ffi.h"
++#endif
+ #include "misc.h"
+ #include "sshbuf.h"
+ #include "ssherr.h"
+@@ -60,6 +63,11 @@
+ 	int	encrypt;
+ 	EVP_CIPHER_CTX *evp;
+ 	struct chachapoly_ctx *cp_ctx;
++#ifndef WITH_OPENSSL
++	graviola_ssh_gcm *gcm;
++	u_char gcm_iv[12];
++	int gcm_exhausted;
++#endif
+ 	struct aesctr_ctx ac_ctx; /* XXX union with evp? */
+ 	const struct sshcipher *cipher;
+ };
+@@ -75,6 +83,7 @@
+ #define CFLAG_CHACHAPOLY	(1<<1)
+ #define CFLAG_AESCTR		(1<<2)
+ #define CFLAG_NONE		(1<<3)
++#define CFLAG_GCM		(1<<4)
+ #define CFLAG_INTERNAL		CFLAG_NONE /* Don't use "none" for packets */
+ #ifdef WITH_OPENSSL
+ 	const EVP_CIPHER	*(*evptype)(void);
+@@ -82,6 +91,18 @@
+ 	void	*ignored;
+ #endif
+ };
++
++#ifndef WITH_OPENSSL
++static void
++gcm_advance(struct sshcipher_ctx *cc)
++{
++	int i;
++	for (i = 11; i >= 4; i--)
++		if (++cc->gcm_iv[i] != 0)
++			return;
++	cc->gcm_exhausted = 1;
++}
++#endif
+ 
+ static const struct sshcipher ciphers[] = {
+ #ifdef WITH_OPENSSL
+@@ -99,6 +120,8 @@
+ 	{ "aes256-gcm@openssh.com",
+ 				16, 32, 12, 16, 0, EVP_aes_256_gcm },
+ #else
++	{ "aes128-gcm@openssh.com", 16, 16, 12, 16, CFLAG_GCM, NULL },
++	{ "aes256-gcm@openssh.com", 16, 32, 12, 16, CFLAG_GCM, NULL },
+ 	{ "aes128-ctr",		16, 16, 0, 0, CFLAG_AESCTR, NULL },
+ 	{ "aes192-ctr",		16, 24, 0, 0, CFLAG_AESCTR, NULL },
+ 	{ "aes256-ctr",		16, 32, 0, 0, CFLAG_AESCTR, NULL },
+@@ -269,6 +292,19 @@
+ 		goto out;
+ 	}
+ #ifndef WITH_OPENSSL
++	if ((cipher->flags & CFLAG_GCM) != 0) {
++		if (keylen != cipher->key_len || iv == NULL || ivlen != 12) {
++			ret = SSH_ERR_INVALID_ARGUMENT;
++			goto out;
++		}
++		if ((cc->gcm = graviola_ssh_gcm_new(key, keylen)) == NULL) {
++			ret = SSH_ERR_ALLOC_FAIL;
++			goto out;
++		}
++		memcpy(cc->gcm_iv, iv, sizeof(cc->gcm_iv));
++		ret = 0;
++		goto out;
++	}
+ 	if ((cc->cipher->flags & CFLAG_AESCTR) != 0) {
+ 		aesctr_keysetup(&cc->ac_ctx, key, 8 * keylen, 8 * ivlen);
+ 		aesctr_ivsetup(&cc->ac_ctx, iv);
+@@ -345,6 +381,25 @@
+ 		return 0;
+ 	}
+ #ifndef WITH_OPENSSL
++	if ((cc->cipher->flags & CFLAG_GCM) != 0) {
++		u_char tag[16];
++		int ok;
++		if ((aadlen != 0 && aadlen != 4) || authlen != 16 || len % 16 || cc->gcm_exhausted)
++			return SSH_ERR_INVALID_ARGUMENT;
++		if (!cc->encrypt)
++			memcpy(tag, src + aadlen + len, sizeof(tag));
++		memmove(dest, src, aadlen + len);
++		if (cc->encrypt)
++			ok = graviola_ssh_gcm_encrypt(cc->gcm, cc->gcm_iv, dest, aadlen,
++			    dest + aadlen, len, dest + aadlen + len);
++		else
++			ok = graviola_ssh_gcm_decrypt(cc->gcm, cc->gcm_iv, dest, aadlen,
++			    dest + aadlen, len, tag);
++		if (!ok)
++			return cc->encrypt ? SSH_ERR_INTERNAL_ERROR : SSH_ERR_MAC_INVALID;
++		gcm_advance(cc);
++		return 0;
++	}
+ 	if ((cc->cipher->flags & CFLAG_AESCTR) != 0) {
+ 		if (aadlen)
+ 			memcpy(dest, src, aadlen);
+@@ -413,6 +468,9 @@
+ {
+ 	if (cc == NULL)
+ 		return;
++#ifndef WITH_OPENSSL
++	graviola_ssh_gcm_free(cc->gcm);
++#endif
+ 	if ((cc->cipher->flags & CFLAG_CHACHAPOLY) != 0) {
+ 		chachapoly_free(cc->cp_ctx);
+ 		cc->cp_ctx = NULL;
+@@ -433,6 +491,15 @@
+ 	int evplen;
+ #endif
+ 
++#ifndef WITH_OPENSSL
++	if ((cc->cipher->flags & CFLAG_GCM) != 0) {
++		if (len != sizeof(cc->gcm_iv) || cc->gcm_exhausted)
++			return SSH_ERR_INVALID_ARGUMENT;
++		memcpy(iv, cc->gcm_iv, len);
++		gcm_advance(cc);
++		return 0;
++	}
++#endif
+ 	if ((cc->cipher->flags & CFLAG_CHACHAPOLY) != 0) {
+ 		if (len != 0)
+ 			return SSH_ERR_INVALID_ARGUMENT;
+@@ -473,6 +540,15 @@
+ 	int evplen = 0;
+ #endif
+ 
++#ifndef WITH_OPENSSL
++	if ((cc->cipher->flags & CFLAG_GCM) != 0) {
++		if (len != sizeof(cc->gcm_iv))
++			return SSH_ERR_INVALID_ARGUMENT;
++		memcpy(cc->gcm_iv, iv, len);
++		cc->gcm_exhausted = 0;
++		return 0;
++	}
++#endif
+ 	if ((cc->cipher->flags & CFLAG_CHACHAPOLY) != 0)
+ 		return 0;
+ 	if ((cc->cipher->flags & CFLAG_NONE) != 0)
