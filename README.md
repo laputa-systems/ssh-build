@@ -130,9 +130,14 @@ with no running command (1 h with one), 60 s for a peer that stops reading, TCP 
 `max-sessions`, `max-unauthenticated-per-ip`, `max-sessions-per-ip` and, in login mode,
 `max-sessions-per-account` (default 8).
 
-**Hardware.** Graviola needs x86-64 Broadwell-class cores (AES-NI, PCLMULQDQ, BMI1, BMI2, ADX, POPCNT, AVX2) or
-aarch64 with NEON, AES, PMULL and SHA2. Both executables check this at startup and exit with a
-message.
+**Hardware.** Release builds target the fleet CPU floor: x86-64-v3 with ADX, AES-NI and PCLMULQDQ
+(Intel Broadwell, AMD Zen 1 and newer), Armv8-A with the crypto extension on Linux arm64, and Apple
+M1 on macOS. CPUs below the floor are unsupported: a release binary may stop with an illegal
+instruction before any check runs. Graviola needs x86-64 AES-NI, PCLMULQDQ, BMI1, BMI2, ADX, POPCNT
+and AVX2, or aarch64 NEON, AES, PMULL and SHA2, and the executables still check these at startup and
+exit with a message. In a floor build, though, the compiler treats every feature the floor requires
+as present, so that check cannot catch a CPU below the floor; it reports a missing feature only in a
+build made without the floor flags.
 
 ### Login mode
 
