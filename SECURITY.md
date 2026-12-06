@@ -241,8 +241,14 @@ push of a private repository with a throwaway key) is an owner-run check, and no
 has been downloaded and checked.
 
 - The end-to-end suite (`test/e2e-git.sh`, 19 checks) passed on macOS arm64, on Linux arm64 and,
-  on a native host with BMI1/AVX2, on Linux x86-64; on an emulated x86-64 CPU without BMI1/AVX2 the
-  server refuses to start with a clear message.
+  on a native host with BMI1/AVX2, on Linux x86-64. Before release builds targeted the fleet CPU
+  floor, the server refused to start with a clear message on an emulated x86-64 CPU without
+  BMI1/AVX2. A floor build no longer does: CPUs below the floor (README, Hardware) are unsupported
+  and the binary may stop with an illegal instruction before any check runs. Its startup CPU check
+  stays, but `is_x86_feature_detected!` is a compile-time `true` for every feature the build
+  targets, so the check cannot catch such a CPU; built with rustc 1.100.0 and
+  `-C target-cpu=x86-64-v3 -C target-feature=+adx,+aes,+pclmulqdq`, a probe of `avx2` and `adx`
+  links no run-time detection.
 - Two clean `--no-cache` builds of the Linux arm64 server are bit-for-bit identical.
 
 ## Native client cancellation
