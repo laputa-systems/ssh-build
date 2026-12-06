@@ -6,7 +6,7 @@
 #   docker buildx build --platform linux/arm64 -f test/linux-e2e.Dockerfile \
 #     --build-arg SSH_DIR=dist/ssh/aarch64-unknown-linux-musl/bin --build-arg OXISH_DIR=dist/oxish/aarch64-unknown-linux-musl/bin \
 #     --build-arg GIT_DIR=<fetched git-build dir relative to the repository> .
-FROM alpine:3.24.2@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6
+FROM oci.17166969.xyz/fleet/alpine@sha256:2d75a80170d9754876d0afe00242df944d95f78d69098c39b1651fcb5aa789c4
 
 ARG SSH_DIR
 ARG OXISH_DIR

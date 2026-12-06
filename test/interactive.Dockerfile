@@ -7,7 +7,7 @@
 #   tmux-build        static tmux and tput from the pinned source tarballs
 #   server-oxish      the login-mode server under test plus ish, tmux, tput, terminfo
 #   server-standin    STAND-IN: Alpine's OpenSSH sshd instead of oxish-server, same account and tools
-#   client            the client under test and the PTY driver (Python image pinned by digest)
+#   client            the client under test and the PTY driver (owned CPython from the owned-tools image)
 #
 # tmux comes from source because no static, checksummed tmux binary is published: BuildKit fetches the
 # upstream release tarballs and verifies each SHA-256 (the same way the OpenSSH Dockerfile does), the
@@ -15,7 +15,7 @@
 # statically, so the server image needs no tmux or ncurses package. tput and a terminfo database come
 # from the same ncurses build.
 
-FROM alpine:3.24.2@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6 AS tmux-build
+FROM oci.17166969.xyz/fleet/alpine@sha256:2d75a80170d9754876d0afe00242df944d95f78d69098c39b1651fcb5aa789c4 AS tmux-build
 ADD --checksum=sha256:720a05ea4b6dbac75d19bb8fd9540e5083a429f0023aeb2bb08f19f97a1eb8dd https://mirror.17166969.xyz/current/alpine/keys/stuff-078fd572.rsa.pub /etc/apk/keys/stuff-078fd572.rsa.pub
 
 RUN apk add --no-cache --repository=https://mirror.17166969.xyz/current/alpine/v3.24/main --repository=https://mirror.17166969.xyz/current/alpine/v3.24/community \
@@ -74,7 +74,7 @@ RUN set -eux; cd tmux; \
     ! readelf -l /out/usr/local/bin/tput | grep -q INTERP; \
     /out/usr/local/bin/tmux -V
 
-FROM alpine:3.24.2@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6 AS server-base
+FROM oci.17166969.xyz/fleet/alpine@sha256:2d75a80170d9754876d0afe00242df944d95f78d69098c39b1651fcb5aa789c4 AS server-base
 
 COPY --from=tmux-build /out/ /
 COPY ish/ish /usr/local/bin/ish
@@ -99,7 +99,9 @@ FROM server-base AS server-oxish
 COPY oxish/ /usr/local/bin/
 CMD ["/bin/sh", "/srv/e2e/entry.sh"]
 
-FROM python:3.14-alpine@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67 AS client
+FROM oci.17166969.xyz/fleet/alpine@sha256:2d75a80170d9754876d0afe00242df944d95f78d69098c39b1651fcb5aa789c4 AS client
+COPY --from=oci.17166969.xyz/owned-tools@sha256:17b15658eaa48a259182d74f7b3cef5269a3f706f88a29ac07ce511db32ede1e /opt/laputa/cpython /opt/laputa/cpython
+ENV PATH=/opt/laputa/cpython/bin:$PATH
 COPY client/ /opt/client/
 COPY interactive-driver.py /opt/driver/interactive-driver.py
 WORKDIR /opt/driver
