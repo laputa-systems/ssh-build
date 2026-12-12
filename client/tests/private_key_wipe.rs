@@ -1,7 +1,8 @@
+mod support;
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::os::unix::fs::PermissionsExt;
-use std::process::Command;
 
 use data_encoding::BASE64;
 use oxish_client::oxish_proto::OpenSshKeyV1;
@@ -63,10 +64,7 @@ fn watched(run: impl FnOnce()) -> usize {
 fn private_key_loading_wipes_freed_and_reallocated_buffers_on_success_and_errors() {
     let directory = tempfile::tempdir().expect("private fixture directory");
     let path = directory.path().join("key");
-    let status = Command::new("ssh-keygen")
-        .args(["-q", "-t", "ed25519", "-N", "", "-C", "wipe-regression", "-f"])
-        .arg(&path).status().expect("fixture key generation");
-    assert!(status.success());
+    support::write_key_file(&path, "wipe-regression");
     let original = std::fs::read_to_string(&path).expect("fixture key");
     let compact: String = original.lines().skip(1).take_while(|line| !line.starts_with("-----")).collect();
     let parsed: OpenSshKeyV1 = original.parse().expect("fixture parser");

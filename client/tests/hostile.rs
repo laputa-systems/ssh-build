@@ -188,8 +188,17 @@ fn a_stalled_write_does_not_buffer_the_peers_traffic_without_bound() {
             io::sink(),
         )
     });
-    let error = outcome.expect_err("the stalled write ends in a timeout");
-    assert!(matches!(error, Error::Timeout { certainty: Certainty::Submitted }), "{error:?}");
+    // The peer sends past the client's 2 MiB window. Whether the client first sees that during
+    // the rekey (a protocol error) or stays stalled until the deadline (a timeout) depends on the
+    // host's socket buffer sizes; either way the command may have run and memory stays bounded.
+    let error = outcome.expect_err("the stalled write ends the command");
+    let ended = match &error {
+        Error::Timeout { certainty: Certainty::Submitted } => true,
+        Error::AfterSubmission { cause } => matches!(**cause, Error::Protocol { .. }),
+        _ => false,
+    };
+    assert!(ended, "{error:?}");
+    assert_eq!(error.certainty(), Certainty::Submitted, "{error:?}");
     assert!(growth < MEMORY_BUDGET, "buffered {growth} bytes");
     drop(connection);
     peer.finish();
@@ -1103,4 +1112,231 @@ fn an_identification_line_past_255_bytes_with_its_crlf_is_refused() {
     let _guard = exclusive();
     let error = identification_outcome(256).expect_err("too long");
     assert!(error.to_string().contains("too long"), "{error:?}");
+}
+
+/// Read frames until the client hangs up and return each one's kind, with the request name for a
+/// channel request.
+fn frames_until_hangup(link: &mut Link) -> Vec<(u8, Vec<u8>)> {
+    let mut seen = Vec::new();
+    while let Ok(frame) = link.try_recv() {
+        let name = if frame.kind == CHANNEL_REQUEST {
+            frame.string_at(4).to_vec()
+        } else {
+            Vec::new()
+        };
+        seen.push((frame.kind, name));
+    }
+    seen
+}
+
+#[test]
+fn a_timed_out_command_is_sent_no_signal() {
+    let _guard = exclusive();
+    let (frames, received) = mpsc::channel();
+    let peer = serve_exec(Behavior::default(), 1 << 20, move |link, _| {
+        let _ = frames.send(frames_until_hangup(link));
+    });
+    let mut connection = peer.connect(TIMEOUT);
+    let error = connection
+        .exec(
+            "command",
+            &ExecOptions {
+                timeout: Some(Duration::from_millis(300)),
+                ..ExecOptions::default()
+            },
+        )
+        .expect_err("deadline");
+    assert!(matches!(error, Error::Timeout { certainty: Certainty::Submitted }), "{error:?}");
+    drop(connection);
+    let frames = received.recv_timeout(Duration::from_secs(10)).expect("peer frames");
+    assert!(
+        !frames.iter().any(|(kind, name)| *kind == CHANNEL_REQUEST && name == b"signal"),
+        "a timed-out command was signalled: {frames:?}"
+    );
+    peer.finish();
+}
+
+fn cancel_after(delay: Duration) -> (oxish_client::Interrupt, thread::JoinHandle<Instant>) {
+    let flag = Arc::new(AtomicBool::new(false));
+    let setter = Arc::clone(&flag);
+    let timer = thread::spawn(move || {
+        thread::sleep(delay);
+        setter.store(true, Ordering::SeqCst);
+        Instant::now()
+    });
+    (Arc::new(move || flag.load(Ordering::SeqCst)), timer)
+}
+
+#[test]
+fn a_cancelled_command_is_sent_term_and_waited_on_for_two_seconds() {
+    let _guard = exclusive();
+    let (requests, received) = mpsc::channel();
+    let peer = serve_exec(Behavior::default(), 1 << 20, move |link, _| {
+        let request = link.expect_reply(CHANNEL_REQUEST);
+        let name = request.string_at(4).to_vec();
+        let want_reply = request.body[8 + name.len()];
+        let signal = request.string_at(9 + name.len()).to_vec();
+        let _ = requests.send((name, want_reply, signal));
+        frames_until_hangup(link);
+    });
+    let mut connection = peer.connect(TIMEOUT);
+    let (interrupt, timer) = cancel_after(Duration::from_millis(200));
+    let error = within(Duration::from_secs(10), move || {
+        let outcome = connection.exec(
+            "command",
+            &ExecOptions {
+                interrupt: Some(interrupt),
+                ..ExecOptions::default()
+            },
+        );
+        drop(connection);
+        outcome
+    })
+    .expect_err("cancelled");
+    let waited = timer.join().expect("timer").elapsed();
+    assert_eq!(
+        error,
+        Error::Cancelled {
+            certainty: Certainty::Submitted,
+            remote: oxish_client::RemoteStop::Unacknowledged,
+        }
+    );
+    assert!(
+        waited >= Duration::from_millis(1900) && waited < Duration::from_millis(3500),
+        "the client waited {waited:?} for an exit report after TERM"
+    );
+    let (name, want_reply, signal) = received.recv_timeout(Duration::from_secs(5)).expect("request");
+    assert_eq!((name.as_slice(), want_reply, signal.as_slice()), (&b"signal"[..], 0, &b"TERM"[..]));
+    peer.finish();
+}
+
+#[test]
+fn a_cancelled_command_whose_exit_is_reported_returns_at_once() {
+    let _guard = exclusive();
+    let peer = serve_exec(Behavior::default(), 1 << 20, |link, channel| {
+        let request = link.expect_reply(CHANNEL_REQUEST);
+        assert_eq!(request.string_at(4), b"signal");
+        link.send(&message(
+            CHANNEL_REQUEST,
+            &[&number(channel), &text(b"exit-signal"), &[0], &text(b"TERM"), &[0], &text(b""), &text(b"")],
+        ));
+        link.eof(channel);
+        link.close(channel);
+        frames_until_hangup(link);
+    });
+    let mut connection = peer.connect(TIMEOUT);
+    let (interrupt, timer) = cancel_after(Duration::from_millis(200));
+    let error = connection
+        .exec(
+            "command",
+            &ExecOptions {
+                interrupt: Some(interrupt),
+                ..ExecOptions::default()
+            },
+        )
+        .expect_err("cancelled");
+    let waited = timer.join().expect("timer").elapsed();
+    assert_eq!(
+        error,
+        Error::Cancelled {
+            certainty: Certainty::Submitted,
+            remote: oxish_client::RemoteStop::Acknowledged {
+                status: ExecStatus::Signaled("TERM".to_owned()),
+            },
+        }
+    );
+    assert!(waited < Duration::from_secs(1), "{waited:?}");
+    drop(connection);
+    peer.finish();
+}
+
+#[test]
+fn data_past_the_two_mib_window_is_refused_and_a_held_window_is_not_returned() {
+    let _guard = exclusive();
+    let (frames, received) = mpsc::channel();
+    let peer = serve_exec(Behavior::default(), 1 << 20, move |link, channel| {
+        let packet = data_packet(channel, 32 * 1024);
+        for _ in 0..(2 * 1024 * 1024 / (32 * 1024)) + 1 {
+            if !link.try_send(&packet) {
+                break;
+            }
+        }
+        let _ = frames.send(frames_until_hangup(link));
+    });
+    let (stdout_file, _fifo, _directory) = silent_stdin();
+    let mut connection = peer.connect(TIMEOUT);
+    let error = within(Duration::from_secs(10), move || {
+        let outcome = connection.exec(
+            "command",
+            &ExecOptions {
+                stdout_file: Some(stdout_file),
+                timeout: Some(Duration::from_secs(5)),
+                ..ExecOptions::default()
+            },
+        );
+        drop(connection);
+        outcome
+    })
+    .expect_err("the window was exceeded");
+    assert!(error.to_string().contains("advertised window"), "{error:?}");
+    assert_eq!(error.certainty(), Certainty::Submitted);
+    let frames = received.recv_timeout(Duration::from_secs(10)).expect("peer frames");
+    assert!(
+        !frames.iter().any(|(kind, _)| *kind == CHANNEL_WINDOW_ADJUST),
+        "the client returned window it still held: {frames:?}"
+    );
+    peer.finish();
+}
+
+#[test]
+fn a_packet_longer_than_64_kib_is_refused_without_reading_it() {
+    let _guard = exclusive();
+    let peer = serve_exec(Behavior::default(), 1 << 20, |link, _| {
+        link.write_raw(&(1u32 << 20).to_be_bytes());
+        link.write_raw(&[0; 64]);
+        thread::sleep(Duration::from_secs(1));
+    });
+    let mut connection = peer.connect(TIMEOUT);
+    let started = Instant::now();
+    let error = connection
+        .exec("command", &ExecOptions::default())
+        .expect_err("too large");
+    assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+    assert!(error.to_string().contains("too large"), "{error:?}");
+    assert_eq!(error.certainty(), Certainty::Submitted);
+    drop(connection);
+    peer.finish();
+}
+
+#[test]
+fn more_than_4096_packets_held_during_a_key_exchange_are_refused() {
+    let _guard = exclusive();
+    let peer = serve_exec(Behavior::default(), 1 << 20, |link, channel| {
+        let packet = data_packet(channel, 32 * 1024);
+        for _ in 0..4 {
+            link.send(&packet);
+        }
+        thread::sleep(Duration::from_millis(400));
+        let tiny = data_packet(channel, 1);
+        for _ in 0..4097 {
+            if !link.try_send(&tiny) {
+                return;
+            }
+        }
+        thread::sleep(Duration::from_secs(2));
+    });
+    let mut config = peer.config(Duration::from_secs(1));
+    config.rekey = RekeyLimits {
+        bytes: 64 * 1024,
+        ..RekeyLimits::default()
+    };
+    let mut connection = Connection::connect(&config).expect("connect");
+    connection.authenticate().expect("authenticate");
+    let error = connection
+        .exec("command", &ExecOptions::default())
+        .expect_err("a server that never answers the key exchange fails the command");
+    // 4097 one-byte packets are far under the byte bound, so only the packet bound can refuse them.
+    assert!(error.to_string().contains("channel windows allow"), "{error:?}");
+    drop(connection);
+    peer.finish();
 }

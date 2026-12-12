@@ -1006,4 +1006,17 @@ mod tests {
         assert!(!reports_socket_failure(PollFlags::HUP));
         assert!(!reports_socket_failure(PollFlags::IN | PollFlags::HUP | PollFlags::OUT));
     }
+
+    #[test]
+    fn server_text_loses_control_and_bidirectional_characters_and_is_cut_to_512() {
+        let controls: String = (0u32..0x20).chain(0x7f..0xa0).filter_map(char::from_u32).collect();
+        let bidi = "\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}";
+        assert_eq!(plain_text(&format!("a{controls}b{bidi}c")), "abc");
+        assert_eq!(plain_text("caf\u{e9} \u{2014} ok"), "caf\u{e9} \u{2014} ok");
+        let exact = "x".repeat(MAX_TEXT);
+        assert_eq!(plain_text(&exact), exact);
+        let long = "y".repeat(MAX_TEXT + 1);
+        assert_eq!(plain_text(&long), format!("{}...", &long[..MAX_TEXT]));
+        assert_eq!(MAX_TEXT, 512);
+    }
 }

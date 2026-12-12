@@ -3,8 +3,8 @@
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::process::Command;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -15,7 +15,9 @@ use oxish_client::oxish_proto::key_exchange::{
     Established, Identities, InitialKeyExchangeState, KeyExchangeOutput, RekeyState,
 };
 use oxish_client::oxish_proto::named::PublicKeyAlgorithm;
-use oxish_client::oxish_proto::{Completion, Encode, ProtoError, ReadState, WriteState};
+use oxish_client::oxish_proto::{
+    Completion, Encode, ProtoError, ReadState, SshPrivateKey, WriteState, pem_encode,
+};
 use oxish_client::{ClientConfig, Connection, DEFAULT_PROVIDER, HostTrust, Identity, KnownHosts};
 use zeroize::Zeroizing;
 
@@ -76,6 +78,52 @@ pub fn number(value: u32) -> [u8; 4] {
     value.to_be_bytes()
 }
 
+/// Write a new unencrypted OpenSSH Ed25519 private key file at `path` with mode 0600, in the
+/// layout `ssh-keygen -t ed25519 -N ""` writes, and its public key line at `path.pub`. Return
+/// the key's public blob.
+///
+/// The key is made in process so that the scripted-peer suites need no `ssh-keygen` binary.
+pub fn write_key_file(path: &Path, comment: &str) -> Vec<u8> {
+    let provider = DEFAULT_PROVIDER;
+    let (signing, pkcs8) = provider
+        .generate_signing_key(&PublicKeyAlgorithm::Ed25519)
+        .expect("client key");
+    let pkcs8 = Zeroizing::new(pkcs8);
+    let single = SshPrivateKey::from_pkcs8(&pkcs8, &*signing).expect("OpenSSH key form");
+    let mut public = text(b"ssh-ed25519");
+    public.extend_from_slice(&text(signing.public_key()));
+
+    let mut check = [0u8; 4];
+    provider.secure_random().fill(&mut check).expect("check bytes");
+    let mut private = Zeroizing::new(Vec::new());
+    private.extend_from_slice(&check);
+    private.extend_from_slice(&check);
+    single.encode(&mut private);
+    private.extend_from_slice(&text(comment.as_bytes()));
+    for pad in 1..=((8 - private.len() % 8) % 8) {
+        private.push(pad as u8);
+    }
+
+    let mut blob = Zeroizing::new(b"openssh-key-v1\0".to_vec());
+    blob.extend_from_slice(&text(b"none"));
+    blob.extend_from_slice(&text(b"none"));
+    blob.extend_from_slice(&text(b""));
+    blob.extend_from_slice(&number(1));
+    blob.extend_from_slice(&text(&public));
+    blob.extend_from_slice(&text(&private));
+    let pem = pem_encode("OPENSSH PRIVATE KEY", &blob);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .and_then(|mut file| file.write_all(pem.as_bytes()))
+        .expect("write the key file");
+    let line = format!("ssh-ed25519 {} {comment}\n", data_encoding::BASE64.encode(&public));
+    std::fs::write(path.with_extension("pub"), line).expect("write the public key file");
+    public
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct Behavior {
     pub fragment_identification: bool,
@@ -98,12 +146,7 @@ pub struct Peer {
 pub fn spawn(behavior: Behavior, script: impl FnOnce(&mut Link) + Send + 'static) -> Peer {
     let directory = tempfile::tempdir().expect("tempdir");
     let key = directory.path().join("client");
-    let status = Command::new("ssh-keygen")
-        .args(["-q", "-t", "ed25519", "-N", "", "-C", "scripted", "-f"])
-        .arg(&key)
-        .status()
-        .expect("ssh-keygen runs");
-    assert!(status.success(), "ssh-keygen failed");
+    write_key_file(&key, "scripted");
 
     let provider = DEFAULT_PROVIDER;
     let (signing, pkcs8) = provider
