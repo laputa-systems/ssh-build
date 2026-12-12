@@ -1,5 +1,5 @@
 Prefix: SSHB
-Next: 8
+Next: 9
 
 ### SSHB-4 · P1 · Login-mode OxiSH server with privilege-separated sessions
 
@@ -20,3 +20,12 @@ Next: 8
 - **Fix with:** none
 - **Effort:** L
 - **Design:** [phase 6](docs/interactive.md#6-laputa-consumes-ssh-build-dropbear-removed-sshb-7)
+
+### SSHB-8 · P4 · Graviola-backed OpenSSH interop peer (parked)
+
+- **Area:** test peer
+- **Where:** `patches/openssh-peer/`, `test/openssh-*-parity.c` on branches `feat/graviola-openssh-peer` (AES-GCM, draft #30), `feat/graviola-openssh-x25519` (#31), `feat/graviola-openssh-ed25519` (#32) and `feat/graviola-openssh-chachapoly` (`bdbf72e`, ChaCha20-Poly1305, no PR); Graviola C facade on graviola `feat/openssh-gcm-ffi` through `feat/openssh-strict-chacha` (graviola drafts #16 to #18)
+- **Problem:** The adapters replace the peer OpenSSH's crypto with Graviola and pass differential parity tests against the LibreSSL peer, but no peer build uses them and full sshd interop never ran. Stuff's STUF-148 ledger (coordinator decision of 2026-12-05, owner may overrule) keeps the libcrypto-linked Alpine `openssh-server` fixtures and big-pile-of-zig's LibreSSL OpenSSH peer as independent interop peers, so nothing needs this peer now.
+- **Recommendation:** Resume only if the owner overrules that decision. Then wire the patches into a peer build, run full sshd interop against the owned clients, and integrate graviola's strict Ed25519 change before promoting #18.
+- **Fix with:** none
+- **Effort:** M
