@@ -188,8 +188,17 @@ fn a_stalled_write_does_not_buffer_the_peers_traffic_without_bound() {
             io::sink(),
         )
     });
-    let error = outcome.expect_err("the stalled write ends in a timeout");
-    assert!(matches!(error, Error::Timeout { certainty: Certainty::Submitted }), "{error:?}");
+    // The peer sends past the client's 2 MiB window. Whether the client first sees that during
+    // the rekey (a protocol error) or stays stalled until the deadline (a timeout) depends on the
+    // host's socket buffer sizes; either way the command may have run and memory stays bounded.
+    let error = outcome.expect_err("the stalled write ends the command");
+    let ended = match &error {
+        Error::Timeout { certainty: Certainty::Submitted } => true,
+        Error::AfterSubmission { cause } => matches!(**cause, Error::Protocol { .. }),
+        _ => false,
+    };
+    assert!(ended, "{error:?}");
+    assert_eq!(error.certainty(), Certainty::Submitted, "{error:?}");
     assert!(growth < MEMORY_BUDGET, "buffered {growth} bytes");
     drop(connection);
     peer.finish();
