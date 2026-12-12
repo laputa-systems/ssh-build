@@ -545,6 +545,11 @@ mod tests {
     fn discarding_drops_full_lines_and_a_partial_line_and_keeps_later_input() {
         let (master, slave) = pty();
         let master = File::from(master);
+        // Without echo: macOS holds echoed bytes until the master reads them, and entering raw
+        // mode waits for the output to drain, so an unread echo would block it for ever.
+        let mut quiet = tcgetattr(&slave).expect("termios");
+        quiet.local_modes.remove(LocalModes::ECHO);
+        tcsetattr(&slave, OptionalActions::Now, &quiet).expect("echo off");
         (&master).write_all(b"first line\nsecond\nunfinished").expect("type");
         assert_eq!(discard_input(&slave).expect("discard"), 18);
         let raw = RawMode::enter(slave.as_fd()).expect("enter");
@@ -565,18 +570,26 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 
+    /// The attributes as a caller sets them. A BSD kernel sets `PENDIN` itself whenever
+    /// canonical mode is turned back on, so it is not part of what a restore must bring back.
+    fn settable(termios: &Termios) -> String {
+        let mut termios = termios.clone();
+        termios.local_modes.remove(LocalModes::PENDIN);
+        format!("{termios:?}")
+    }
+
     #[test]
     fn raw_mode_restores_the_original_attributes_on_drop_and_on_panic() {
         let (_master, slave) = pty();
-        let before = format!("{:?}", tcgetattr(&slave).expect("termios"));
+        let before = settable(&tcgetattr(&slave).expect("termios"));
         {
             let raw = RawMode::enter(slave.as_fd()).expect("enter");
             let during = tcgetattr(&slave).expect("termios");
             assert!(!during.local_modes.contains(LocalModes::ICANON));
             assert!(!during.local_modes.contains(LocalModes::ECHO));
-            assert_eq!(format!("{:?}", raw.original()), before);
+            assert_eq!(settable(raw.original()), before);
         }
-        assert_eq!(format!("{:?}", tcgetattr(&slave).expect("termios")), before);
+        assert_eq!(settable(&tcgetattr(&slave).expect("termios")), before);
 
         let fd = slave.as_fd();
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -584,7 +597,7 @@ mod tests {
             panic!("session failed");
         }));
         assert!(unwound.is_err());
-        assert_eq!(format!("{:?}", tcgetattr(&slave).expect("termios")), before);
+        assert_eq!(settable(&tcgetattr(&slave).expect("termios")), before);
         drop(File::from(slave));
     }
 }
