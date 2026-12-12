@@ -101,7 +101,7 @@ package: check-target
 # Client suites that need no server and no OpenSSH binary: the unit tests, the scripted-peer
 # suites (an in-process OxiSH server state machine) and the allocator and descriptor probes.
 CLIENT_OFFLINE_TESTS = --lib --test protocol --test hostile --test authentication --test descriptors \
-	--test review_probes --test wipe --test private_key_wipe --test fifo --test hash_wipe
+	--test review_probes --test wipe --test private_key_wipe --test policy --test fifo --test hash_wipe
 
 test:
 	mkdir -p .work/tmp
