@@ -13,7 +13,7 @@ The roadmap, [docs/roadmap.md](docs/roadmap.md), holds current and future work.
 
 ```sh
 make build TARGET=<triple> [PRODUCT=ssh|oxish]   # build and package into dist/release
-make test                                        # server tests and key generation interop
+make test                                        # server tests, key generation interop, offline client suites
 make verify TARGET=<triple>                       # unpack the archives, run runtime and e2e tests
 make fetch | package | lint | clean
 SSH_BIN_DIR=dist/ssh/<triple>/bin sh test/runtime.sh                # client qualification

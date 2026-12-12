@@ -98,10 +98,16 @@ package: check-target
 			esac; \
 		done
 
+# Client suites that need no server and no OpenSSH binary: the unit tests, the scripted-peer
+# suites (an in-process OxiSH server state machine) and the allocator and descriptor probes.
+CLIENT_OFFLINE_TESTS = --lib --test protocol --test hostile --test authentication --test descriptors \
+	--test review_probes --test wipe --test private_key_wipe --test fifo --test hash_wipe
+
 test:
 	mkdir -p .work/tmp
 	TMPDIR="$(CURDIR)/.work/tmp" CARGO_TARGET_DIR="$(CURDIR)/.work/target-oxish" cargo test --locked --manifest-path vendor/oxish/Cargo.toml
 	TMPDIR="$(CURDIR)/.work/tmp" CARGO_TARGET_DIR="$(CURDIR)/.work/target-oxish-client" cargo test --locked --manifest-path client/Cargo.toml --test keygen
+	TMPDIR="$(CURDIR)/.work/tmp" CARGO_TARGET_DIR="$(CURDIR)/.work/target-oxish-client" cargo test --locked --manifest-path client/Cargo.toml $(CLIENT_OFFLINE_TESTS)
 
 verify: check-target
 	@sh scripts/verify-release.sh "$(OUT_DIR)"

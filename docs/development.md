@@ -79,6 +79,7 @@ refused. The manifest lists the `executables`, and `make verify` checks they mat
 
 ```sh
 cargo test --locked --manifest-path client/Cargo.toml --test keygen   # oxish-keygen vs OpenSSH's ssh-keygen
+cargo test --locked --manifest-path client/Cargo.toml --lib --test protocol --test hostile   # offline client suites; make test runs all of them
 client/fixture/ssh-fixture.sh exec cargo test --locked --manifest-path client/Cargo.toml   # client suite against OpenSSH sshd in Docker, incl. SFTP (--test sftp)
 SSH_BIN_DIR=... OXISH_BIN_DIR=... sh test/oxish-keygen.sh             # the same on the unpacked archives
 sh scripts/check-crypto-graph.sh [--selftest]      # Graviola is the only provider (server and client: graph and Cargo.lock)
@@ -178,8 +179,8 @@ Both are `Apache-2.0 OR MIT` or `Apache-2.0 OR ISC OR MIT-0` (SPDX headers and `
 ## CI and releases
 
 `.github/workflows/lint.yml` (`make lint`: script syntax, the crypto-graph self-test, and
-`scripts/audit-release.sh`) and `test.yml` (vendor and crypto-graph checks plus the server tests on
-macOS arm64 and Linux arm64/x86-64) run on pull requests and pushes to `master`. Those tests skip
+`scripts/audit-release.sh`) and `test.yml` (vendor and crypto-graph checks plus `make test`: the server tests, the key generator
+interop test and the client suites that need no server, on macOS arm64 and Linux arm64/x86-64) run on pull requests and pushes to `master`. Those tests skip
 the hybrid post-quantum handshake when the runner's `ssh` cannot offer it; `test/e2e-git.sh` in the
 release job requires it.
 

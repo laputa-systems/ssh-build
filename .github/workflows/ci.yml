@@ -43,5 +43,5 @@ jobs:
           sh scripts/vendor-graviola.sh verify
       - name: Graviola is the only crypto provider
         run: sh scripts/check-crypto-graph.sh
-      - name: Server and key generator tests
+      - name: Server, key generator and offline client tests
         run: make test
