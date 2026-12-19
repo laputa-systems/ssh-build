@@ -109,6 +109,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "laputa-rustix"
+version = "1.1.7"
+source = "sparse+https://crates.17166969.xyz/current/registry/"
+checksum = "dace3c14e2e7edfedb353b425aa38b84b9f9dff536f2e450d07b31ed239afa2e"
+dependencies = [
+ "bitflags",
+ "errno",
+ "libc",
+ "linux-raw-sys",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -132,10 +144,10 @@ version = "0.1.0"
 dependencies = [
  "data-encoding",
  "graviola",
+ "laputa-rustix",
  "libc",
  "oxish-graviola",
  "oxish-proto",
- "rustix",
  "sha2",
  "tempfile",
  "zeroize",
