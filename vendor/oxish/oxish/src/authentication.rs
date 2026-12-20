@@ -19,7 +19,11 @@ use tokio::{
 };
 use tracing::{debug, error, info, instrument, warn};
 
-use crate::{Connection, Error, login::LoginAccounts, receive};
+use crate::{
+    Connection, Error, login::LoginAccounts,
+    private_file::{check_owner_and_mode, read_private_file},
+    receive,
+};
 
 /// Who may authenticate: the one Git account, or the accounts of login mode
 pub(crate) enum Principals<'a> {
@@ -321,14 +325,15 @@ impl Account {
     ///
     /// Fails closed: the file and its directory must belong to the server user and not be
     /// writable by anyone else, the file must not be a symlink, and every non-comment line
-    /// must be a valid key carrying an explicit `git-access` option. Any other option, a
-    /// duplicate option, or an unparsable line is an error rather than a skipped entry.
+    /// must be a valid key carrying either `git-access` or a `git-read`/`git-write` scope. Any
+    /// other option, a duplicate option, or an unparsable line is an error rather than a
+    /// skipped entry.
     pub fn from_file(
         name: Username,
         path: &Path,
         provider: &dyn CryptoProvider,
     ) -> anyhow::Result<Self> {
-        let contents = read_trusted_file(path, "authorized keys", false)?;
+        let contents = read_private_file(path, "authorized keys")?;
 
         let mut keys = Vec::new();
         for (index, line) in contents.lines().enumerate() {
@@ -340,13 +345,13 @@ impl Account {
             let key = AuthorizedKey::from_str(line, provider)
                 .with_context(|| format!("{}:{number}: invalid key or unsupported option", path.display()))?;
             anyhow::ensure!(
-                key.options.git_access.is_some(),
-                "{}:{number}: missing git-access option",
+                key.options.git_access.is_some() || key.options.git_scope.is_some(),
+                "{}:{number}: missing git-access, git-read or git-write option",
                 path.display()
             );
             anyhow::ensure!(
                 !keys.iter().any(|existing: &AuthorizedKey| existing.same_key(&key)),
-                "{}:{number}: duplicate key (a key may appear once, with one git-access)",
+                "{}:{number}: duplicate key (a key may appear once, with one access option)",
                 path.display()
             );
             keys.push(key);
@@ -355,62 +360,6 @@ impl Account {
         anyhow::ensure!(keys.len() <= MAX_KEYS, "{} has too many keys", path.display());
         Ok(Self { name, keys })
     }
-}
-
-/// Refuse a file or directory that someone else could have changed
-///
-/// It must belong to the server user (or, with `root_may_own`, to root) and not be writable by
-/// group or others.
-fn check_owner_and_mode(meta: &std::fs::Metadata, name: &Path, root_may_own: bool) -> anyhow::Result<()> {
-    use std::os::unix::fs::MetadataExt as _;
-
-    let euid = rustix::process::geteuid().as_raw();
-    let owned = meta.uid() == euid || (root_may_own && meta.uid() == 0);
-    anyhow::ensure!(
-        owned && meta.mode() & 0o022 == 0,
-        "{} must be owned by the server user and not writable by others",
-        name.display()
-    );
-    Ok(())
-}
-
-/// Read a small configuration file that must not be controllable by anyone else
-///
-/// The file and its directory must belong to the server user (or, with `root_may_own`, to root)
-/// and not be writable by group or others; the file must be a regular file and not a symlink.
-pub(crate) fn read_trusted_file(path: &Path, what: &str, root_may_own: bool) -> anyhow::Result<String> {
-    let contents = read_trusted_bytes(path, what, root_may_own)?;
-    String::from_utf8(contents).with_context(|| format!("{} is not valid UTF-8", path.display()))
-}
-
-/// [`read_trusted_file`] without requiring the contents to be text
-pub(crate) fn read_trusted_bytes(path: &Path, what: &str, root_may_own: bool) -> anyhow::Result<Vec<u8>> {
-    use std::{fs::OpenOptions, io::Read as _, os::unix::fs::OpenOptionsExt as _};
-
-    let parent = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    check_owner_and_mode(
-        &std::fs::metadata(parent).with_context(|| format!("{what} directory"))?,
-        parent,
-        root_may_own,
-    )?;
-
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        .with_context(|| format!("failed to open {what} file `{}`", path.display()))?;
-    let meta = file.metadata()?;
-    anyhow::ensure!(meta.is_file(), "{} is not a regular file", path.display());
-    check_owner_and_mode(&meta, path, root_may_own)?;
-    anyhow::ensure!(meta.len() <= MAX_KEY_FILE_BYTES, "{} is too large", path.display());
-
-    let mut contents = Vec::new();
-    file.read_to_end(&mut contents)
-        .with_context(|| format!("failed to read `{}`", path.display()))?;
-    Ok(contents)
 }
 
 /// Refuse to execute a program, as a privileged listener, that someone else could have replaced
@@ -494,7 +443,6 @@ const MAX_ATTEMPTS: u8 = 6;
 
 /// Time from the end of key exchange to a successful public-key login
 const AUTHENTICATION_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_KEY_FILE_BYTES: u64 = 1 << 20;
 const MAX_KEYS: usize = 1024;
 
 const SUPPORTED_METHODS: &[MethodName<'_>] = &[MethodName::PublicKey];
@@ -539,6 +487,19 @@ mod tests {
             "# only a comment\n".to_owned(),
         ] {
             assert!(load(&bad, 0o600).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn authorized_keys_accept_git_scopes() {
+        for options in [
+            r#"git-read="a.git""#,
+            r#"git-write="*""#,
+            r#"git-read="a.git,team/b.git",git-write="c.git""#,
+        ] {
+            let account = load(&format!("{options} {KEY}\n"), 0o600).unwrap();
+            assert_eq!(account.keys.len(), 1);
+            assert!(account.keys[0].options.git_scope.is_some(), "{options}");
         }
     }
 

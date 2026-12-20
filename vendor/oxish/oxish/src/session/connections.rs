@@ -150,7 +150,7 @@ impl Channels {
                     warn!("rejecting second exec request on a channel");
                     false
                 } else if let Ok(permit) = processes.try_acquire_owned() {
-                    match grant.policy.authorize(exec.command, grant.options.git_access) {
+                    match grant.policy.authorize(exec.command, grant.options) {
                         Ok(command) => match Process::spawn_git(&command, channel.protocol, permit) {
                             Ok(process) => {
                                 info!(service = ?command.service, "running git command");
@@ -943,6 +943,7 @@ pub fn fuzz_channel_state(data: &[u8]) {
     let fixture = fuzz_fixture();
     let options = KeyOptions {
         git_access: Some(GitAccess::Read),
+        git_scope: None,
     };
     let grant = Grant {
         policy: &fixture.policy,
@@ -1185,6 +1186,7 @@ mod tests {
         let policy = GitPolicy::new(&repos, &bin).unwrap();
         let options = KeyOptions {
             git_access: Some(GitAccess::Read),
+            git_scope: None,
         };
         let grant = Grant {
             policy: &policy,

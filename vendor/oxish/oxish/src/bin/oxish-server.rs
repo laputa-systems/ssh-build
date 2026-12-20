@@ -147,6 +147,12 @@ async fn main() -> anyhow::Result<()> {
                 anyhow::bail!("--repo-root, --git-dir and --authorized-keys are required");
             };
             let policy = GitPolicy::new(repo_root, git_dir).context("unsafe git configuration")?;
+            let policy = match &args.repositories {
+                Some(file) => policy
+                    .with_repositories(file)
+                    .context("unsafe git configuration")?,
+                None => policy,
+            };
             let name = Username::try_from(args.user.clone()).context("invalid --user")?;
             let account = Account::from_file(name, authorized_keys, provider)?;
             Server::new(account, host_keys_loaded, session_bin, policy, provider)?
@@ -243,9 +249,14 @@ struct Args {
     /// Git mode: trusted directory with `git`, `git-upload-pack` and `git-receive-pack` (a git-build install)
     #[clap(long)]
     git_dir: Option<PathBuf>,
-    /// Git mode: authorized_keys-format file; every key needs `git-access="read"` or `git-access="write"`
+    /// Git mode: authorized_keys-format file; every key needs `git-access="read"` or `git-access="write"`,
+    /// or with --repositories `git-read="DIR,..."` and/or `git-write="DIR,..."` (`*` for all)
     #[clap(long)]
     authorized_keys: Option<PathBuf>,
+    /// Git mode: TOML file of `"public/name" = "directory"` lines: serve only these names (with or
+    /// without `.git`), each to the keys whose scope holds its directory; read again for every command
+    #[clap(long)]
+    repositories: Option<PathBuf>,
     /// Git mode: the one SSH user name clients must use
     #[clap(long, default_value = "git")]
     user: String,
@@ -289,6 +300,7 @@ impl Args {
             (self.repo_root.is_some(), "--repo-root"),
             (self.git_dir.is_some(), "--git-dir"),
             (self.authorized_keys.is_some(), "--authorized-keys"),
+            (self.repositories.is_some(), "--repositories"),
         ]
         .into_iter()
         .filter_map(|(set, name)| set.then_some(name))

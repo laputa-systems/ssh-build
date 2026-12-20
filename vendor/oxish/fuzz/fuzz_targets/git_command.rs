@@ -8,7 +8,7 @@ use std::{
 };
 
 use libfuzzer_sys::fuzz_target;
-use oxish::{GitAccess, GitPolicy};
+use oxish::{GitAccess, GitPolicy, KeyOptions};
 
 struct Fixture {
     policy: GitPolicy,
@@ -50,7 +50,8 @@ fn fixture() -> &'static Fixture {
 fuzz_target!(|data: &[u8]| {
     let fixture = fixture();
     for access in [Some(GitAccess::Read), Some(GitAccess::Write), None] {
-        let Ok(command) = fixture.policy.authorize(data, access) else {
+        let key = KeyOptions { git_access: access, git_scope: None };
+        let Ok(command) = fixture.policy.authorize(data, &key) else {
             continue;
         };
 

@@ -158,8 +158,86 @@ impl fmt::Debug for AuthorizedKey {
 /// <https://man.openbsd.org/sshd.8#AUTHORIZED_KEYS_FILE_FORMAT>.
 #[derive(Clone, Debug, Default)]
 pub struct KeyOptions {
-    /// The Git access the key grants (`git-access="read"` or `git-access="write"`)
+    /// The Git access the key grants to every repository (`git-access="read"` or `git-access="write"`)
     pub git_access: Option<GitAccess>,
+    /// The repositories the key is limited to (`git-read="..."` and `git-write="..."`)
+    pub git_scope: Option<GitScope>,
+}
+
+/// The repository directories a key may read and write; writing implies reading
+///
+/// Each option lists directories below the repository root, separated by commas, or is `*` for
+/// every repository. A repository named by neither option is out of reach.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GitScope {
+    read: Option<GitRepositories>,
+    write: Option<GitRepositories>,
+}
+
+impl GitScope {
+    /// Whether the scope covers an operation needing `needed` on the repository in `directory`
+    pub fn allows(&self, directory: &str, needed: GitAccess) -> bool {
+        let covers = |granted: &Option<GitRepositories>| {
+            granted.as_ref().is_some_and(|granted| granted.contains(directory))
+        };
+        covers(&self.write) || (needed == GitAccess::Read && covers(&self.read))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum GitRepositories {
+    All,
+    Named(Vec<String>),
+}
+
+impl GitRepositories {
+    fn parse(value: &str) -> Option<Self> {
+        if value == "*" {
+            return Some(Self::All);
+        }
+
+        let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/');
+        let mut named = Vec::<String>::new();
+        for directory in value.split(',') {
+            if directory.is_empty()
+                || !directory.chars().all(plain)
+                || named.iter().any(|known| known == directory)
+            {
+                return None;
+            }
+            named.push(directory.to_owned());
+        }
+        Some(Self::Named(named))
+    }
+
+    fn contains(&self, directory: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Named(named) => named.iter().any(|known| known == directory),
+        }
+    }
+
+    fn encode_optional(value: Option<&Self>, buf: &mut Vec<u8>) {
+        match value {
+            None => String::new(),
+            Some(Self::All) => "*".to_owned(),
+            Some(Self::Named(named)) => named.join(","),
+        }
+        .as_bytes()
+        .encode(buf);
+    }
+
+    fn decode_optional(bytes: &[u8]) -> Result<Decoded<'_, Option<Self>>, ProtoError> {
+        let Decoded { value, next } = <&[u8]>::decode(bytes)?;
+        let value = match value {
+            [] => None,
+            text => match str::from_utf8(text).ok().and_then(Self::parse) {
+                Some(repositories) => Some(repositories),
+                None => return Err(ProtoError::InvalidPacket("invalid git scope in key options")),
+            },
+        };
+        Ok(Decoded { value, next })
+    }
 }
 
 /// What a key may do with Git repositories; writing implies reading
@@ -192,7 +270,8 @@ impl KeyOptions {
     /// Options are separated by commas and take the form `name` or `name="value"`, where `\"`
     /// in a value stands for a literal quote. Names are case-insensitive. Whitespace is only
     /// allowed inside quoted values, and ends the options. Unknown, duplicate or malformed
-    /// options invalidate the line, in which case no key type is returned.
+    /// options invalidate the line, in which case no key type is returned. So does `git-access`
+    /// next to `git-read` or `git-write`.
     ///
     /// Returns the options, the key type and the rest of the line after the key type.
     fn parse(s: &str) -> (Self, Option<PublicKeyAlgorithm<'_>>, &str) {
@@ -235,12 +314,27 @@ impl KeyOptions {
             };
 
             match (name.to_ascii_lowercase().as_str(), value) {
-                ("git-access", Some(value)) if options.git_access.is_none() => {
+                ("git-access", Some(value))
+                    if options.git_access.is_none() && options.git_scope.is_none() =>
+                {
                     let Some(access) = GitAccess::parse(&value) else {
                         debug!(value, "invalid git-access value");
                         return (options, None, rest);
                     };
                     options.git_access = Some(access)
+                }
+                (name @ ("git-read" | "git-write"), Some(value)) if options.git_access.is_none() => {
+                    let scope = options.git_scope.get_or_insert_default();
+                    let granted = match name {
+                        "git-read" => &mut scope.read,
+                        _ => &mut scope.write,
+                    };
+                    let (None, Some(repositories)) = (&granted, GitRepositories::parse(&value))
+                    else {
+                        debug!(name, value, "invalid or repeated git scope");
+                        return (options, None, rest);
+                    };
+                    *granted = Some(repositories)
                 }
                 _ => {
                     debug!(option = name, "invalid key option");
@@ -275,6 +369,9 @@ impl Encode for KeyOptions {
             Some(GitAccess::Write) => 2,
         };
         buf.push(tag);
+        let scope = self.git_scope.as_ref();
+        GitRepositories::encode_optional(scope.and_then(|scope| scope.read.as_ref()), buf);
+        GitRepositories::encode_optional(scope.and_then(|scope| scope.write.as_ref()), buf);
     }
 }
 
@@ -291,8 +388,15 @@ impl Decode<'_> for KeyOptions {
             _ => return Err(ProtoError::InvalidPacket("invalid git access in key options")),
         };
 
+        let Decoded { value: read, next } = GitRepositories::decode_optional(next)?;
+        let Decoded { value: write, next } = GitRepositories::decode_optional(next)?;
+        let git_scope = match (&read, &write) {
+            (None, None) => None,
+            _ => Some(GitScope { read, write }),
+        };
+
         Ok(Decoded {
-            value: Self { git_access },
+            value: Self { git_access, git_scope },
             next,
         })
     }
@@ -755,13 +859,81 @@ mod tests {
     fn key_options_round_trip() {
         for git_access in [None, Some(GitAccess::Read), Some(GitAccess::Write)] {
             let mut buf = Vec::new();
-            KeyOptions { git_access }.encode(&mut buf);
+            KeyOptions { git_access, git_scope: None }.encode(&mut buf);
             let decoded = KeyOptions::decode(&buf).unwrap();
             assert_eq!(decoded.value.git_access, git_access);
             assert!(decoded.next.is_empty());
         }
         assert!(KeyOptions::decode(&[3]).is_err());
         assert!(KeyOptions::decode(&[]).is_err());
+    }
+
+    fn scope(options: &str) -> Option<GitScope> {
+        let line = format!("{options} ssh-ed25519 {KEY}");
+        let (parsed, key_type, _) = KeyOptions::parse(&line);
+        key_type.and(parsed.git_scope)
+    }
+
+    #[test]
+    fn git_scope_limits_each_access_to_its_repositories() {
+        let mixed = scope(r#"git-read="a.git,team/b.git",git-write="c.git""#).unwrap();
+        for (directory, read, write) in [
+            ("a.git", true, false),
+            ("team/b.git", true, false),
+            ("c.git", true, true),
+            ("d.git", false, false),
+            ("A.git", false, false),
+            ("a", false, false),
+            ("*", false, false),
+            ("", false, false),
+        ] {
+            assert_eq!(mixed.allows(directory, GitAccess::Read), read, "{directory:?}");
+            assert_eq!(mixed.allows(directory, GitAccess::Write), write, "{directory:?}");
+        }
+
+        let readable = scope(r#"git-read="*""#).unwrap();
+        assert!(readable.allows("a.git", GitAccess::Read));
+        assert!(!readable.allows("a.git", GitAccess::Write));
+        assert!(scope(r#"git-write="*""#).unwrap().allows("a.git", GitAccess::Write));
+        assert!(!GitScope::default().allows("a.git", GitAccess::Read));
+    }
+
+    #[test]
+    fn malformed_git_scopes_invalidate_the_line() {
+        for options in [
+            r#"git-read="""#,
+            r#"git-read="a.git,""#,
+            r#"git-read=",a.git""#,
+            r#"git-read="a.git, b.git""#,
+            r#"git-read="a.git,a.git""#,
+            r#"git-read="*,a.git""#,
+            r#"git-read="a.git",git-read="b.git""#,
+            r#"git-read="a.git",git-access="write""#,
+            r#"git-access="read",git-write="a.git""#,
+            r#"git-read"#,
+            r#"git-admin="a.git""#,
+        ] {
+            assert_eq!(scope(options), None, "{options}");
+        }
+    }
+
+    #[test]
+    fn git_scope_round_trips() {
+        for options in [
+            r#"git-read="*""#,
+            r#"git-write="a.git""#,
+            r#"git-read="a.git,team/b.git",git-write="*""#,
+        ] {
+            let git_scope = scope(options);
+            assert!(git_scope.is_some());
+            let mut buf = Vec::new();
+            KeyOptions { git_access: None, git_scope: git_scope.clone() }.encode(&mut buf);
+            let decoded = KeyOptions::decode(&buf).unwrap();
+            assert_eq!(decoded.value.git_scope, git_scope);
+            assert!(decoded.next.is_empty());
+            assert!(KeyOptions::decode(&buf[..buf.len() - 1]).is_err());
+        }
+        assert!(KeyOptions::decode(&[0, 0, 0, 0, 1, b' ', 0, 0, 0, 0]).is_err());
     }
 
     const KEY: &str =
