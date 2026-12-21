@@ -27,6 +27,12 @@ impl ChaCha20Poly1305 {
     ///
     /// On exit, `cipher_inout` contains the ciphertext of the message,
     /// and `tag_out` contains the authentication tag.
+    ///
+    /// # Panics
+    ///
+    /// If `cipher_inout` is longer than RFC 8439 allows, 2^38 - 64 bytes:
+    /// past that, ChaCha20's 32-bit block counter would wrap to the block
+    /// that keyed Poly1305 and reuse keystream.  Nothing is written then.
     pub fn encrypt(
         &self,
         nonce: &[u8; 12],
@@ -34,6 +40,7 @@ impl ChaCha20Poly1305 {
         cipher_inout: &mut [u8],
         tag_out: &mut [u8; 16],
     ) {
+        assert_message_len(cipher_inout.len());
         let _entry = Entry::new_secret();
         self.cipher(nonce, aad, cipher_inout, tag_out, true);
     }
@@ -49,7 +56,8 @@ impl ChaCha20Poly1305 {
     /// On success, `cipher_inout` contains the plaintext of the message,
     /// and `Ok(())` is returned.
     /// Otherwise, `Err(Error::DecryptFailed)` is returned and `cipher_inout`
-    /// is cleared.
+    /// is cleared.  That includes a `cipher_inout` longer than RFC 8439
+    /// allows, which no conforming sender can produce.
     pub fn decrypt(
         &self,
         nonce: &[u8; 12],
@@ -58,6 +66,10 @@ impl ChaCha20Poly1305 {
         tag: &[u8],
     ) -> Result<(), Error> {
         let _entry = Entry::new_secret();
+        if !message_len_allowed(cipher_inout.len()) {
+            cipher_inout.fill(0x00);
+            return Err(Error::DecryptFailed);
+        }
         let mut actual_tag = [0u8; 16];
         self.cipher(nonce, aad, cipher_inout, &mut actual_tag, false);
 
@@ -121,6 +133,21 @@ impl ChaCha20Poly1305 {
     }
 }
 
+/// The most bytes RFC 8439 lets one key and nonce encrypt: block 0 keys
+/// Poly1305, and the 32-bit block counter then covers blocks 1 to 2^32 - 1.
+const MAX_MESSAGE_LEN: u64 = ((1 << 32) - 1) * 64;
+
+pub(super) fn message_len_allowed(len: usize) -> bool {
+    len as u64 <= MAX_MESSAGE_LEN
+}
+
+pub(super) fn assert_message_len(len: usize) {
+    assert!(
+        message_len_allowed(len),
+        "ChaCha20-Poly1305 message longer than RFC 8439 allows"
+    );
+}
+
 impl Drop for ChaCha20Poly1305 {
     fn drop(&mut self) {
         zeroise(&mut self.key);
@@ -131,6 +158,50 @@ impl Drop for ChaCha20Poly1305 {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    fn keystream_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
+        let mut full_nonce = [0u8; 16];
+        full_nonce[..4].copy_from_slice(&counter.to_le_bytes());
+        full_nonce[4..].copy_from_slice(nonce);
+        let mut block = [0u8; 64];
+        ChaCha20::new(key, &full_nonce).cipher(&mut block);
+        block
+    }
+
+    #[test]
+    fn message_length_limit() {
+        assert_eq!(MAX_MESSAGE_LEN, (1 << 38) - 64);
+        assert!(message_len_allowed(0));
+        #[cfg(target_pointer_width = "64")]
+        {
+            let max = MAX_MESSAGE_LEN as usize;
+            assert!(message_len_allowed(max));
+            assert!(!message_len_allowed(max + 1));
+            assert!(!message_len_allowed(usize::MAX));
+            assert_message_len(max);
+            assert!(std::panic::catch_unwind(|| assert_message_len(max + 1)).is_err());
+        }
+    }
+
+    #[test]
+    fn block_counter_wraps_to_the_poly1305_key_block() {
+        let key = [0x42u8; 32];
+        let nonce = [0x24u8; 12];
+        for (first, len) in [(0xffff_fffc_u32, 1024), (0xffff_ffff, 192), (0xffff_fffe, 64 * 3)] {
+            let mut full_nonce = [0u8; 16];
+            full_nonce[..4].copy_from_slice(&first.to_le_bytes());
+            full_nonce[4..].copy_from_slice(&nonce);
+            let mut stream = vec![0u8; len];
+            ChaCha20::new(&key, &full_nonce).cipher(&mut stream);
+            for (i, block) in stream.chunks(64).enumerate() {
+                let counter = first.wrapping_add(i as u32);
+                assert_eq!(block, keystream_block(&key, counter, &nonce), "block {counter:#x}");
+            }
+            let wrapped = (0u32.wrapping_sub(first) as usize) * 64;
+            assert_eq!(stream[wrapped..wrapped + 64], keystream_block(&key, 0, &nonce));
+        }
+    }
+
     #[test]
     fn test_vector() {
         // from RFC7539
