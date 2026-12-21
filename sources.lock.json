@@ -26,12 +26,12 @@
     {
       "name": "graviola",
       "version": "0.4.5",
-      "url": "https://codeload.github.com/laputa-systems/graviola/tar.gz/bbb6286c5bd312411a79feb165232b0b3a6b19fa",
-      "sha256": "c1a88cd34bf2efb0fa915439661883dbda88904bf36cda9c6cf22610353af989",
+      "url": "https://codeload.github.com/laputa-systems/graviola/tar.gz/51f45d4c689c82ee990b4e6eb479c447f645ad6c",
+      "sha256": "cda481021db0fa37c8056bcc5a00d62a6bf54cfa4b5f49da2b4c132427054158",
       "role": "source",
       "note": "pinned fork revision; sha256 is of its codeload archive",
       "repo": "https://github.com/laputa-systems/graviola",
-      "rev": "bbb6286c5bd312411a79feb165232b0b3a6b19fa"
+      "rev": "51f45d4c689c82ee990b4e6eb479c447f645ad6c"
     }
   ]
 }

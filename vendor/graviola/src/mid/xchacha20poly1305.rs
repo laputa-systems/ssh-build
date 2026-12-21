@@ -3,6 +3,7 @@
 
 use crate::Error;
 use crate::low::chacha20::XChaCha20;
+use crate::mid::chacha20poly1305::{assert_message_len, message_len_allowed};
 use crate::low::poly1305::Poly1305;
 use crate::low::{Entry, ct_equal, zeroise};
 
@@ -27,6 +28,12 @@ impl XChaCha20Poly1305 {
     ///
     /// On exit, `cipher_inout` contains the ciphertext of the message,
     /// and `tag_out` contains the authentication tag.
+    ///
+    /// # Panics
+    ///
+    /// If `cipher_inout` is longer than RFC 8439 allows, 2^38 - 64 bytes:
+    /// past that, ChaCha20's 32-bit block counter would wrap to the block
+    /// that keyed Poly1305 and reuse keystream.  Nothing is written then.
     pub fn encrypt(
         &self,
         nonce: &[u8; 24],
@@ -34,6 +41,7 @@ impl XChaCha20Poly1305 {
         cipher_inout: &mut [u8],
         tag_out: &mut [u8; 16],
     ) {
+        assert_message_len(cipher_inout.len());
         let _entry = Entry::new_secret();
         self.cipher(nonce, aad, cipher_inout, tag_out, true);
     }
@@ -49,7 +57,8 @@ impl XChaCha20Poly1305 {
     /// On success, `cipher_inout` contains the plaintext of the message,
     /// and `Ok(())` is returned.
     /// Otherwise, `Err(Error::DecryptFailed)` is returned and `cipher_inout`
-    /// is cleared.
+    /// is cleared.  That includes a `cipher_inout` longer than RFC 8439
+    /// allows, which no conforming sender can produce.
     pub fn decrypt(
         &self,
         nonce: &[u8; 24],
@@ -58,6 +67,10 @@ impl XChaCha20Poly1305 {
         tag: &[u8],
     ) -> Result<(), Error> {
         let _entry = Entry::new_secret();
+        if !message_len_allowed(cipher_inout.len()) {
+            cipher_inout.fill(0x00);
+            return Err(Error::DecryptFailed);
+        }
         let mut actual_tag = [0u8; 16];
         self.cipher(nonce, aad, cipher_inout, &mut actual_tag, false);
 
