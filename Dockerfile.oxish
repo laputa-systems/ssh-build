@@ -63,6 +63,7 @@ RUN rustup-init -y --no-modify-path --profile minimal --default-toolchain none \
 
 COPY vendor/oxish /src/vendor/oxish
 COPY vendor/graviola /src/vendor/graviola
+COPY .cargo/config.toml /src/.cargo/config.toml
 COPY client/Cargo.toml client/Cargo.lock /src/client/
 COPY client/src /src/client/src
 
