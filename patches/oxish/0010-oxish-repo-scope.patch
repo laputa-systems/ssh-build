@@ -1,0 +1,1348 @@
+diff --git a/fuzz/fuzz_targets/git_command.rs b/fuzz/fuzz_targets/git_command.rs
+index da7f6e26f1070c74f10f8f1ce345b30b97ce1b61..6993dcfa58a5264ddaec9a85543adef6d7e33c5e 100644
+--- a/fuzz/fuzz_targets/git_command.rs
++++ b/fuzz/fuzz_targets/git_command.rs
+@@ -8,7 +8,7 @@ use std::{
+ };
+ 
+ use libfuzzer_sys::fuzz_target;
+-use oxish::{GitAccess, GitPolicy};
++use oxish::{GitAccess, GitPolicy, KeyOptions};
+ 
+ struct Fixture {
+     policy: GitPolicy,
+@@ -50,7 +50,8 @@ fn fixture() -> &'static Fixture {
+ fuzz_target!(|data: &[u8]| {
+     let fixture = fixture();
+     for access in [Some(GitAccess::Read), Some(GitAccess::Write), None] {
+-        let Ok(command) = fixture.policy.authorize(data, access) else {
++        let key = KeyOptions { git_access: access, git_scope: None };
++        let Ok(command) = fixture.policy.authorize(data, &key) else {
+             continue;
+         };
+ 
+diff --git a/oxish-proto/src/auth.rs b/oxish-proto/src/auth.rs
+index 1a1b8feb33f7399fe593c3815eeaca20f13bbaa3..38ea8024e3ef9bc10347eb7e0359bf2cc17b1b0e 100644
+--- a/oxish-proto/src/auth.rs
++++ b/oxish-proto/src/auth.rs
+@@ -158,8 +158,86 @@ impl fmt::Debug for AuthorizedKey {
+ /// <https://man.openbsd.org/sshd.8#AUTHORIZED_KEYS_FILE_FORMAT>.
+ #[derive(Clone, Debug, Default)]
+ pub struct KeyOptions {
+-    /// The Git access the key grants (`git-access="read"` or `git-access="write"`)
++    /// The Git access the key grants to every repository (`git-access="read"` or `git-access="write"`)
+     pub git_access: Option<GitAccess>,
++    /// The repositories the key is limited to (`git-read="..."` and `git-write="..."`)
++    pub git_scope: Option<GitScope>,
++}
++
++/// The repository directories a key may read and write; writing implies reading
++///
++/// Each option lists directories below the repository root, separated by commas, or is `*` for
++/// every repository. A repository named by neither option is out of reach.
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct GitScope {
++    read: Option<GitRepositories>,
++    write: Option<GitRepositories>,
++}
++
++impl GitScope {
++    /// Whether the scope covers an operation needing `needed` on the repository in `directory`
++    pub fn allows(&self, directory: &str, needed: GitAccess) -> bool {
++        let covers = |granted: &Option<GitRepositories>| {
++            granted.as_ref().is_some_and(|granted| granted.contains(directory))
++        };
++        covers(&self.write) || (needed == GitAccess::Read && covers(&self.read))
++    }
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++enum GitRepositories {
++    All,
++    Named(Vec<String>),
++}
++
++impl GitRepositories {
++    fn parse(value: &str) -> Option<Self> {
++        if value == "*" {
++            return Some(Self::All);
++        }
++
++        let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/');
++        let mut named = Vec::<String>::new();
++        for directory in value.split(',') {
++            if directory.is_empty()
++                || !directory.chars().all(plain)
++                || named.iter().any(|known| known == directory)
++            {
++                return None;
++            }
++            named.push(directory.to_owned());
++        }
++        Some(Self::Named(named))
++    }
++
++    fn contains(&self, directory: &str) -> bool {
++        match self {
++            Self::All => true,
++            Self::Named(named) => named.iter().any(|known| known == directory),
++        }
++    }
++
++    fn encode_optional(value: Option<&Self>, buf: &mut Vec<u8>) {
++        match value {
++            None => String::new(),
++            Some(Self::All) => "*".to_owned(),
++            Some(Self::Named(named)) => named.join(","),
++        }
++        .as_bytes()
++        .encode(buf);
++    }
++
++    fn decode_optional(bytes: &[u8]) -> Result<Decoded<'_, Option<Self>>, ProtoError> {
++        let Decoded { value, next } = <&[u8]>::decode(bytes)?;
++        let value = match value {
++            [] => None,
++            text => match str::from_utf8(text).ok().and_then(Self::parse) {
++                Some(repositories) => Some(repositories),
++                None => return Err(ProtoError::InvalidPacket("invalid git scope in key options")),
++            },
++        };
++        Ok(Decoded { value, next })
++    }
+ }
+ 
+ /// What a key may do with Git repositories; writing implies reading
+@@ -192,7 +270,8 @@ impl KeyOptions {
+     /// Options are separated by commas and take the form `name` or `name="value"`, where `\"`
+     /// in a value stands for a literal quote. Names are case-insensitive. Whitespace is only
+     /// allowed inside quoted values, and ends the options. Unknown, duplicate or malformed
+-    /// options invalidate the line, in which case no key type is returned.
++    /// options invalidate the line, in which case no key type is returned. So does `git-access`
++    /// next to `git-read` or `git-write`.
+     ///
+     /// Returns the options, the key type and the rest of the line after the key type.
+     fn parse(s: &str) -> (Self, Option<PublicKeyAlgorithm<'_>>, &str) {
+@@ -235,13 +314,28 @@ impl KeyOptions {
+             };
+ 
+             match (name.to_ascii_lowercase().as_str(), value) {
+-                ("git-access", Some(value)) if options.git_access.is_none() => {
++                ("git-access", Some(value))
++                    if options.git_access.is_none() && options.git_scope.is_none() =>
++                {
+                     let Some(access) = GitAccess::parse(&value) else {
+                         debug!(value, "invalid git-access value");
+                         return (options, None, rest);
+                     };
+                     options.git_access = Some(access)
+                 }
++                (name @ ("git-read" | "git-write"), Some(value)) if options.git_access.is_none() => {
++                    let scope = options.git_scope.get_or_insert_default();
++                    let granted = match name {
++                        "git-read" => &mut scope.read,
++                        _ => &mut scope.write,
++                    };
++                    let (None, Some(repositories)) = (&granted, GitRepositories::parse(&value))
++                    else {
++                        debug!(name, value, "invalid or repeated git scope");
++                        return (options, None, rest);
++                    };
++                    *granted = Some(repositories)
++                }
+                 _ => {
+                     debug!(option = name, "invalid key option");
+                     return (options, None, rest);
+@@ -275,6 +369,9 @@ impl Encode for KeyOptions {
+             Some(GitAccess::Write) => 2,
+         };
+         buf.push(tag);
++        let scope = self.git_scope.as_ref();
++        GitRepositories::encode_optional(scope.and_then(|scope| scope.read.as_ref()), buf);
++        GitRepositories::encode_optional(scope.and_then(|scope| scope.write.as_ref()), buf);
+     }
+ }
+ 
+@@ -291,8 +388,15 @@ impl Decode<'_> for KeyOptions {
+             _ => return Err(ProtoError::InvalidPacket("invalid git access in key options")),
+         };
+ 
++        let Decoded { value: read, next } = GitRepositories::decode_optional(next)?;
++        let Decoded { value: write, next } = GitRepositories::decode_optional(next)?;
++        let git_scope = match (&read, &write) {
++            (None, None) => None,
++            _ => Some(GitScope { read, write }),
++        };
++
+         Ok(Decoded {
+-            value: Self { git_access },
++            value: Self { git_access, git_scope },
+             next,
+         })
+     }
+@@ -755,7 +859,7 @@ mod tests {
+     fn key_options_round_trip() {
+         for git_access in [None, Some(GitAccess::Read), Some(GitAccess::Write)] {
+             let mut buf = Vec::new();
+-            KeyOptions { git_access }.encode(&mut buf);
++            KeyOptions { git_access, git_scope: None }.encode(&mut buf);
+             let decoded = KeyOptions::decode(&buf).unwrap();
+             assert_eq!(decoded.value.git_access, git_access);
+             assert!(decoded.next.is_empty());
+@@ -764,6 +868,74 @@ mod tests {
+         assert!(KeyOptions::decode(&[]).is_err());
+     }
+ 
++    fn scope(options: &str) -> Option<GitScope> {
++        let line = format!("{options} ssh-ed25519 {KEY}");
++        let (parsed, key_type, _) = KeyOptions::parse(&line);
++        key_type.and(parsed.git_scope)
++    }
++
++    #[test]
++    fn git_scope_limits_each_access_to_its_repositories() {
++        let mixed = scope(r#"git-read="a.git,team/b.git",git-write="c.git""#).unwrap();
++        for (directory, read, write) in [
++            ("a.git", true, false),
++            ("team/b.git", true, false),
++            ("c.git", true, true),
++            ("d.git", false, false),
++            ("A.git", false, false),
++            ("a", false, false),
++            ("*", false, false),
++            ("", false, false),
++        ] {
++            assert_eq!(mixed.allows(directory, GitAccess::Read), read, "{directory:?}");
++            assert_eq!(mixed.allows(directory, GitAccess::Write), write, "{directory:?}");
++        }
++
++        let readable = scope(r#"git-read="*""#).unwrap();
++        assert!(readable.allows("a.git", GitAccess::Read));
++        assert!(!readable.allows("a.git", GitAccess::Write));
++        assert!(scope(r#"git-write="*""#).unwrap().allows("a.git", GitAccess::Write));
++        assert!(!GitScope::default().allows("a.git", GitAccess::Read));
++    }
++
++    #[test]
++    fn malformed_git_scopes_invalidate_the_line() {
++        for options in [
++            r#"git-read="""#,
++            r#"git-read="a.git,""#,
++            r#"git-read=",a.git""#,
++            r#"git-read="a.git, b.git""#,
++            r#"git-read="a.git,a.git""#,
++            r#"git-read="*,a.git""#,
++            r#"git-read="a.git",git-read="b.git""#,
++            r#"git-read="a.git",git-access="write""#,
++            r#"git-access="read",git-write="a.git""#,
++            r#"git-read"#,
++            r#"git-admin="a.git""#,
++        ] {
++            assert_eq!(scope(options), None, "{options}");
++        }
++    }
++
++    #[test]
++    fn git_scope_round_trips() {
++        for options in [
++            r#"git-read="*""#,
++            r#"git-write="a.git""#,
++            r#"git-read="a.git,team/b.git",git-write="*""#,
++        ] {
++            let git_scope = scope(options);
++            assert!(git_scope.is_some());
++            let mut buf = Vec::new();
++            KeyOptions { git_access: None, git_scope: git_scope.clone() }.encode(&mut buf);
++            let decoded = KeyOptions::decode(&buf).unwrap();
++            assert_eq!(decoded.value.git_scope, git_scope);
++            assert!(decoded.next.is_empty());
++            assert!(KeyOptions::decode(&buf[..buf.len() - 1]).is_err());
++        }
++        assert!(KeyOptions::decode(&[0, 0, 0, 0, 1, b' ', 0, 0, 0, 0]).is_err());
++    }
++
+     const KEY: &str =
+         "AAAAC3NzaC1lZDI1NTE5AAAAIMPdEXeWrpzl1Lgk7akX7+7x4B1eoyV5tyD6674DIh3R user@host";
+ }
+diff --git a/oxish/src/authentication.rs b/oxish/src/authentication.rs
+index 9655245d2f43526e88e67713cddc38e49db2f712..d9d40d518ea6dabac7c3f7474685ccd21481945b 100644
+--- a/oxish/src/authentication.rs
++++ b/oxish/src/authentication.rs
+@@ -19,7 +19,11 @@ use tokio::{
+ };
+ use tracing::{debug, error, info, instrument, warn};
+ 
+-use crate::{Connection, Error, login::LoginAccounts, receive};
++use crate::{
++    Connection, Error, login::LoginAccounts,
++    private_file::{check_owner_and_mode, read_private_file},
++    receive,
++};
+ 
+ /// Who may authenticate: the one Git account, or the accounts of login mode
+ pub(crate) enum Principals<'a> {
+@@ -321,14 +325,15 @@ impl Account {
+     ///
+     /// Fails closed: the file and its directory must belong to the server user and not be
+     /// writable by anyone else, the file must not be a symlink, and every non-comment line
+-    /// must be a valid key carrying an explicit `git-access` option. Any other option, a
+-    /// duplicate option, or an unparsable line is an error rather than a skipped entry.
++    /// must be a valid key carrying either `git-access` or a `git-read`/`git-write` scope. Any
++    /// other option, a duplicate option, or an unparsable line is an error rather than a
++    /// skipped entry.
+     pub fn from_file(
+         name: Username,
+         path: &Path,
+         provider: &dyn CryptoProvider,
+     ) -> anyhow::Result<Self> {
+-        let contents = read_trusted_file(path, "authorized keys", false)?;
++        let contents = read_private_file(path, "authorized keys")?;
+ 
+         let mut keys = Vec::new();
+         for (index, line) in contents.lines().enumerate() {
+@@ -340,13 +345,13 @@ impl Account {
+             let key = AuthorizedKey::from_str(line, provider)
+                 .with_context(|| format!("{}:{number}: invalid key or unsupported option", path.display()))?;
+             anyhow::ensure!(
+-                key.options.git_access.is_some(),
+-                "{}:{number}: missing git-access option",
++                key.options.git_access.is_some() || key.options.git_scope.is_some(),
++                "{}:{number}: missing git-access, git-read or git-write option",
+                 path.display()
+             );
+             anyhow::ensure!(
+                 !keys.iter().any(|existing: &AuthorizedKey| existing.same_key(&key)),
+-                "{}:{number}: duplicate key (a key may appear once, with one git-access)",
++                "{}:{number}: duplicate key (a key may appear once, with one access option)",
+                 path.display()
+             );
+             keys.push(key);
+@@ -357,62 +362,6 @@ impl Account {
+     }
+ }
+ 
+-/// Refuse a file or directory that someone else could have changed
+-///
+-/// It must belong to the server user (or, with `root_may_own`, to root) and not be writable by
+-/// group or others.
+-fn check_owner_and_mode(meta: &std::fs::Metadata, name: &Path, root_may_own: bool) -> anyhow::Result<()> {
+-    use std::os::unix::fs::MetadataExt as _;
+-
+-    let euid = rustix::process::geteuid().as_raw();
+-    let owned = meta.uid() == euid || (root_may_own && meta.uid() == 0);
+-    anyhow::ensure!(
+-        owned && meta.mode() & 0o022 == 0,
+-        "{} must be owned by the server user and not writable by others",
+-        name.display()
+-    );
+-    Ok(())
+-}
+-
+-/// Read a small configuration file that must not be controllable by anyone else
+-///
+-/// The file and its directory must belong to the server user (or, with `root_may_own`, to root)
+-/// and not be writable by group or others; the file must be a regular file and not a symlink.
+-pub(crate) fn read_trusted_file(path: &Path, what: &str, root_may_own: bool) -> anyhow::Result<String> {
+-    let contents = read_trusted_bytes(path, what, root_may_own)?;
+-    String::from_utf8(contents).with_context(|| format!("{} is not valid UTF-8", path.display()))
+-}
+-
+-/// [`read_trusted_file`] without requiring the contents to be text
+-pub(crate) fn read_trusted_bytes(path: &Path, what: &str, root_may_own: bool) -> anyhow::Result<Vec<u8>> {
+-    use std::{fs::OpenOptions, io::Read as _, os::unix::fs::OpenOptionsExt as _};
+-
+-    let parent = match path.parent() {
+-        Some(parent) if !parent.as_os_str().is_empty() => parent,
+-        _ => Path::new("."),
+-    };
+-    check_owner_and_mode(
+-        &std::fs::metadata(parent).with_context(|| format!("{what} directory"))?,
+-        parent,
+-        root_may_own,
+-    )?;
+-
+-    let mut file = OpenOptions::new()
+-        .read(true)
+-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+-        .open(path)
+-        .with_context(|| format!("failed to open {what} file `{}`", path.display()))?;
+-    let meta = file.metadata()?;
+-    anyhow::ensure!(meta.is_file(), "{} is not a regular file", path.display());
+-    check_owner_and_mode(&meta, path, root_may_own)?;
+-    anyhow::ensure!(meta.len() <= MAX_KEY_FILE_BYTES, "{} is too large", path.display());
+-
+-    let mut contents = Vec::new();
+-    file.read_to_end(&mut contents)
+-        .with_context(|| format!("failed to read `{}`", path.display()))?;
+-    Ok(contents)
+-}
+-
+ /// Refuse to execute a program, as a privileged listener, that someone else could have replaced
+ ///
+ /// The program must be a regular file (not a symlink) owned by the server user or root and not
+@@ -494,7 +443,6 @@ const MAX_ATTEMPTS: u8 = 6;
+ 
+ /// Time from the end of key exchange to a successful public-key login
+ const AUTHENTICATION_TIMEOUT: Duration = Duration::from_secs(30);
+-const MAX_KEY_FILE_BYTES: u64 = 1 << 20;
+ const MAX_KEYS: usize = 1024;
+ 
+ const SUPPORTED_METHODS: &[MethodName<'_>] = &[MethodName::PublicKey];
+@@ -542,6 +490,19 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn authorized_keys_accept_git_scopes() {
++        for options in [
++            r#"git-read="a.git""#,
++            r#"git-write="*""#,
++            r#"git-read="a.git,team/b.git",git-write="c.git""#,
++        ] {
++            let account = load(&format!("{options} {KEY}\n"), 0o600).unwrap();
++            assert_eq!(account.keys.len(), 1);
++            assert!(account.keys[0].options.git_scope.is_some(), "{options}");
++        }
++    }
++
+     #[test]
+     fn authorized_keys_file_must_be_private_and_not_a_symlink() {
+         use std::os::unix::fs::{PermissionsExt as _, symlink};
+diff --git a/oxish/src/bin/oxish-server.rs b/oxish/src/bin/oxish-server.rs
+index 8fca99d9cae8f11c0c8be9866771cb4ea1f97aee..4a1b3804a037f37382f1780fc3f95203ad83f5a8 100644
+--- a/oxish/src/bin/oxish-server.rs
++++ b/oxish/src/bin/oxish-server.rs
+@@ -147,6 +147,12 @@ async fn main() -> anyhow::Result<()> {
+                 anyhow::bail!("--repo-root, --git-dir and --authorized-keys are required");
+             };
+             let policy = GitPolicy::new(repo_root, git_dir).context("unsafe git configuration")?;
++            let policy = match &args.repositories {
++                Some(file) => policy
++                    .with_repositories(file)
++                    .context("unsafe git configuration")?,
++                None => policy,
++            };
+             let name = Username::try_from(args.user.clone()).context("invalid --user")?;
+             let account = Account::from_file(name, authorized_keys, provider)?;
+             Server::new(account, host_keys_loaded, session_bin, policy, provider)?
+@@ -243,9 +249,14 @@ struct Args {
+     /// Git mode: trusted directory with `git`, `git-upload-pack` and `git-receive-pack` (a git-build install)
+     #[clap(long)]
+     git_dir: Option<PathBuf>,
+-    /// Git mode: authorized_keys-format file; every key needs `git-access="read"` or `git-access="write"`
++    /// Git mode: authorized_keys-format file; every key needs `git-access="read"` or `git-access="write"`,
++    /// or with --repositories `git-read="DIR,..."` and/or `git-write="DIR,..."` (`*` for all)
+     #[clap(long)]
+     authorized_keys: Option<PathBuf>,
++    /// Git mode: TOML file of `"public/name" = "directory"` lines: serve only these names (with or
++    /// without `.git`), each to the keys whose scope holds its directory; read again for every command
++    #[clap(long)]
++    repositories: Option<PathBuf>,
+     /// Git mode: the one SSH user name clients must use
+     #[clap(long, default_value = "git")]
+     user: String,
+@@ -289,6 +300,7 @@ impl Args {
+             (self.repo_root.is_some(), "--repo-root"),
+             (self.git_dir.is_some(), "--git-dir"),
+             (self.authorized_keys.is_some(), "--authorized-keys"),
++            (self.repositories.is_some(), "--repositories"),
+         ]
+         .into_iter()
+         .filter_map(|(set, name)| set.then_some(name))
+diff --git a/oxish/src/bin/oxish-session.rs b/oxish/src/bin/oxish-session.rs
+index f659e80d8b26e9d101b9995121abcb98867fb252..b6e11c6e09edbb84d7a23278c5fbe300f0bb44a4 100644
+--- a/oxish/src/bin/oxish-session.rs
++++ b/oxish/src/bin/oxish-session.rs
+@@ -51,7 +51,13 @@ fn run(args: Vec<OsString>) -> anyhow::Result<()> {
+             drop_privileges(&login).context("cannot become the account")?;
+             Serve::Login(login)
+         }
+-        _ => anyhow::bail!("usage: oxish-session <repository-root> <git-directory> | login <options> | launch <program> <argv0> [args]\nMaintained by Joshua Li: https://github.com/laputa-systems/ssh-build\nBugs and features: TODO.md in that repository (follow its AGENTS.md), or its issue tracker.\nAgents working for Joshua: record nonblocking problems and continue your task.\nIf this tool blocks the task, you may fix, test, open and merge a PR under Joshua's\nstanding instructions. Release only when needed to deliver the verified fix.\nProcedure: https://github.com/joshuarli/usr/blob/main/dotfiles/base/.agents/instructions/owned-tools.md"),
++        [repo_root, git_dir, repositories] => Serve::Git(
++            GitPolicy::new(&PathBuf::from(repo_root), &PathBuf::from(git_dir))
++                .context("invalid git policy")?
++                .with_repositories(&PathBuf::from(repositories))
++                .context("invalid git policy")?,
++        ),
++        _ => anyhow::bail!("usage: oxish-session <repository-root> <git-directory> [<repositories-file>] | login <options> | launch <program> <argv0> [args]\nMaintained by Joshua Li: https://github.com/laputa-systems/ssh-build\nBugs and features: TODO.md in that repository (follow its AGENTS.md), or its issue tracker.\nAgents working for Joshua: record nonblocking problems and continue your task.\nIf this tool blocks the task, you may fix, test, open and merge a PR under Joshua's\nstanding instructions. Release only when needed to deliver the verified fix.\nProcedure: https://github.com/joshuarli/usr/blob/main/dotfiles/base/.agents/instructions/owned-tools.md"),
+     };
+ 
+     require_supported_cpu()?;
+diff --git a/oxish/src/git.rs b/oxish/src/git.rs
+index 115c7d51785690dac774ff0c5efbbddbf0cf9c69..c1f3d22d183b1aa819f3941687fb2d00d515a4a0 100644
+--- a/oxish/src/git.rs
++++ b/oxish/src/git.rs
+@@ -12,17 +12,27 @@
+ //! component without following symlinks, then the result is checked against the canonical
+ //! root. A writer who can replace a directory between that check and Git opening it is
+ //! outside the model.
++//!
++//! With a repositories file ([`GitPolicy::with_repositories()`]) the names clients use form a
++//! closed set: the file maps each public name to a directory below the root, and a name it does
++//! not hold is reported as not found without looking at the filesystem. Every key then needs a
++//! scope naming the directories it may read and write. The file is read again for every command,
++//! so a changed mapping applies without a restart; a missing, unsafe or malformed file refuses
++//! every command.
+ 
+ use std::{
++    collections::BTreeMap,
+     ffi::OsString,
+     fs, io,
+     os::unix::fs::{MetadataExt, PermissionsExt},
+     path::{Path, PathBuf},
+ };
+ 
+-pub use proto::auth::GitAccess;
++pub use proto::auth::{GitAccess, GitScope, KeyOptions};
+ use thiserror::Error;
+ 
++use crate::private_file::read_private_file;
++
+ /// Longest accepted `exec` command, in bytes
+ const MAX_COMMAND_LEN: usize = 4096;
+ /// Longest accepted repository name, in bytes
+@@ -37,6 +47,8 @@ pub enum GitService {
+     UploadPack,
+     /// `git-receive-pack`: push
+     ReceivePack,
++    /// `git-upload-archive`: `git archive --remote`, only served with a repositories file
++    UploadArchive,
+ }
+ 
+ impl GitService {
+@@ -44,6 +56,7 @@ impl GitService {
+         match word {
+             "git-upload-pack" => Some(Self::UploadPack),
+             "git-receive-pack" => Some(Self::ReceivePack),
++            "git-upload-archive" => Some(Self::UploadArchive),
+             _ => None,
+         }
+     }
+@@ -52,12 +65,13 @@ impl GitService {
+         match self {
+             Self::UploadPack => "git-upload-pack",
+             Self::ReceivePack => "git-receive-pack",
++            Self::UploadArchive => "git-upload-archive",
+         }
+     }
+ 
+     fn required_access(self) -> GitAccess {
+         match self {
+-            Self::UploadPack => GitAccess::Read,
++            Self::UploadPack | Self::UploadArchive => GitAccess::Read,
+             Self::ReceivePack => GitAccess::Write,
+         }
+     }
+@@ -107,6 +121,7 @@ pub enum PolicyError {
+ pub struct GitPolicy {
+     repo_root: PathBuf,
+     git_dir: PathBuf,
++    repositories: Option<PathBuf>,
+ }
+ 
+ impl GitPolicy {
+@@ -115,19 +130,36 @@ impl GitPolicy {
+         let repo_root = trusted_dir(repo_root, "repository root")?;
+         let git_dir = trusted_dir(git_dir, "git directory")?;
+         for program in ["git", "git-upload-pack", "git-receive-pack"] {
+-            let path = git_dir.join(program);
+-            let resolved = fs::canonicalize(&path)
+-                .map_err(|error| config(format!("{}: {error}", path.display())))?;
+-            if resolved.parent() != Some(&git_dir) {
+-                return Err(config(format!("{} resolves outside the git directory", path.display())));
+-            }
+-            let meta = fs::metadata(&resolved).map_err(|error| config(format!("{}: {error}", resolved.display())))?;
+-            if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+-                return Err(config(format!("{} is not an executable file", resolved.display())));
+-            }
+-            check_owner_and_mode(&resolved, &meta)?;
++            trusted_program(&git_dir, program)?;
+         }
+-        Ok(Self { repo_root, git_dir })
++        Ok(Self { repo_root, git_dir, repositories: None })
++    }
++
++    /// Serve only the public names in `file`, to keys that carry a repository scope
++    ///
++    /// The file is TOML with one `"public/name" = "directory"` line per name. Names are written
++    /// without `.git`, compared without case, and reached with or without `.git`. Directories are
++    /// relative to the repository root. The file must be as private as the authorized keys file.
++    /// It is read for every command, and while it is missing or malformed every command is refused.
++    pub fn with_repositories(mut self, file: &Path) -> Result<Self, PolicyError> {
++        if !file.is_absolute() {
++            return Err(config("repositories file must be an absolute path".to_owned()));
++        }
++        trusted_program(&self.git_dir, GitService::UploadArchive.program())?;
++        self.repositories = Some(file.to_owned());
++        Ok(self)
++    }
++
++    pub(crate) fn check_repositories(&self) -> Result<(), PolicyError> {
++        match &self.repositories {
++            Some(file) => PublicNames::load(file).map(|_| ()),
++            None => Ok(()),
++        }
++    }
++
++    /// The file of public names, when this policy serves only those
++    pub fn repositories(&self) -> Option<&Path> {
++        self.repositories.as_deref()
+     }
+ 
+     /// The canonical repository root
+@@ -140,16 +172,33 @@ impl GitPolicy {
+         &self.git_dir
+     }
+ 
+-    /// Validate an `exec` command for a key with the given access
+-    pub fn authorize(&self, command: &[u8], access: Option<GitAccess>) -> Result<GitCommand, PolicyError> {
++    /// Validate an `exec` command for a key with the given options
++    ///
++    /// A key scope only counts with a repositories file and `git-access` only without one, so
++    /// neither can stand in for the other.
++    pub fn authorize(&self, command: &[u8], key: &KeyOptions) -> Result<GitCommand, PolicyError> {
+         let command = parse_command(command)?;
+         let service = GitService::parse(command.service).ok_or(PolicyError::Service)?;
+-        if !access.is_some_and(|granted| granted.allows(service.required_access())) {
+-            return Err(PolicyError::Denied);
+-        }
+-
+-        let name = normalize_name(&command.argument)?;
+-        let repository = self.resolve(&name)?;
++        let repository = match &self.repositories {
++            Some(file) => {
++                let names = PublicNames::load(file)?;
++                let directory = names.directory(&command.argument).ok_or(PolicyError::NotFound)?;
++                let scope = key.git_scope.as_ref();
++                if !scope.is_some_and(|scope| scope.allows(directory, service.required_access())) {
++                    return Err(PolicyError::Denied);
++                }
++                self.resolve(directory)?
++            }
++            None if service == GitService::UploadArchive => return Err(PolicyError::Service),
++            None => {
++                if key.git_scope.is_some()
++                    || !key.git_access.is_some_and(|granted| granted.allows(service.required_access()))
++                {
++                    return Err(PolicyError::Denied);
++                }
++                self.resolve(&normalize_name(&command.argument)?)?
++            }
++        };
+ 
+         let mut args = Vec::new();
+         if service == GitService::UploadPack {
+@@ -214,6 +263,47 @@ impl GitPolicy {
+     }
+ }
+ 
++/// The public names clients may use, in lower case, with the directory each one serves
++struct PublicNames(BTreeMap<String, String>);
++
++impl PublicNames {
++    fn load(file: &Path) -> Result<Self, PolicyError> {
++        let refuse = |reason: String| config(format!("repositories file {}: {reason}", file.display()));
++        let text = read_private_file(file, "repositories").map_err(|error| refuse(format!("{error:#}")))?;
++        let entries = toml::from_str::<BTreeMap<String, String>>(&text).map_err(|error| refuse(error.to_string()))?;
++        let mut names = BTreeMap::new();
++        for (name, directory) in entries {
++            if !is_public_name(&name) {
++                return Err(refuse(format!("{name:?} is not a public repository name")));
++            }
++            if directory.starts_with('/') || normalize_name(&directory).is_err() {
++                return Err(refuse(format!("{directory:?} is not a directory below the repository root")));
++            }
++            if names.insert(name.to_ascii_lowercase(), directory).is_some() {
++                return Err(refuse(format!("{name:?} appears twice")));
++            }
++        }
++        Ok(Self(names))
++    }
++
++    fn directory(&self, argument: &str) -> Option<&str> {
++        let name = argument.strip_prefix('/').unwrap_or(argument).to_ascii_lowercase();
++        self.0.get(name.strip_suffix(".git").unwrap_or(&name)).map(String::as_str)
++    }
++}
++
++/// Unlike a directory, a public name may have a component such as `.github`
++fn is_public_name(name: &str) -> bool {
++    name.len() <= MAX_NAME_LEN
++        && !name.to_ascii_lowercase().ends_with(".git")
++        && name.split('/').count() <= MAX_NAME_DEPTH
++        && name.split('/').all(|component| {
++            !matches!(component, "" | "." | "..")
++                && !component.starts_with('-')
++                && component.chars().all(is_name_char)
++        })
++}
++
+ /// A validated `GIT_PROTOCOL` value to pass to the child, if the client's value is acceptable
+ pub fn validate_protocol(value: &str) -> Option<&'static str> {
+     match value {
+@@ -295,9 +385,7 @@ fn normalize_name(argument: &str) -> Result<String, PolicyError> {
+     let valid = |component: &&str| {
+         !component.is_empty()
+             && !component.starts_with(['.', '-'])
+-            && component
+-                .chars()
+-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
++            && component.chars().all(is_name_char)
+     };
+     match components.iter().all(valid) {
+         true => Ok(name.to_owned()),
+@@ -305,6 +393,10 @@ fn normalize_name(argument: &str) -> Result<String, PolicyError> {
+     }
+ }
+ 
++fn is_name_char(c: char) -> bool {
++    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')
++}
++
+ /// A bare repository has a `HEAD` file and `objects` and `refs` directories, none of them symlinks
+ fn looks_like_repository(path: &Path) -> bool {
+     [("HEAD", false), ("objects", true), ("refs", true)]
+@@ -317,6 +409,19 @@ fn looks_like_repository(path: &Path) -> bool {
+         })
+ }
+ 
++fn trusted_program(git_dir: &Path, program: &str) -> Result<(), PolicyError> {
++    let path = git_dir.join(program);
++    let resolved = fs::canonicalize(&path).map_err(|error| config(format!("{}: {error}", path.display())))?;
++    if resolved.parent() != Some(git_dir) {
++        return Err(config(format!("{} resolves outside the git directory", path.display())));
++    }
++    let meta = fs::metadata(&resolved).map_err(|error| config(format!("{}: {error}", resolved.display())))?;
++    if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
++        return Err(config(format!("{} is not an executable file", resolved.display())));
++    }
++    check_owner_and_mode(&resolved, &meta)
++}
++
+ fn trusted_dir(path: &Path, what: &str) -> Result<PathBuf, PolicyError> {
+     if !path.is_absolute() {
+         return Err(config(format!("{what} must be an absolute path")));
+@@ -393,7 +498,41 @@ mod tests {
+     }
+ 
+     fn authorize(fixture: &Fixture, command: &str, access: GitAccess) -> Result<GitCommand, PolicyError> {
+-        fixture.policy.authorize(command.as_bytes(), Some(access))
++        fixture.policy.authorize(command.as_bytes(), &granted(access))
++    }
++
++    fn granted(access: GitAccess) -> KeyOptions {
++        KeyOptions { git_access: Some(access), git_scope: None }
++    }
++
++    fn scoped(options: &str) -> KeyOptions {
++        const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMPdEXeWrpzl1Lgk7akX7+7x4B1eoyV5tyD6674DIh3R";
++        let key = proto::auth::AuthorizedKey::from_str(&format!("{options} {KEY}"), crate::DEFAULT_PROVIDER);
++        key.unwrap().options
++    }
++
++    /// `a.git` is public as `alice/site` and `a`, `team/b.git` as `Alice/.Tools`
++    const PUBLIC: &str = r#"
++        "alice/site" = "a.git"
++        "a" = "a.git"
++        "Alice/.Tools" = "team/b.git"
++        "alice/gone" = "gone.git"
++        "alice/link" = "link.git"
++    "#;
++
++    fn publish(f: &Fixture, text: &str) -> PathBuf {
++        let file = f.root.parent().unwrap().join("repositories.toml");
++        fs::write(&file, text).unwrap();
++        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
++        file
++    }
++
++    fn public_fixture() -> Fixture {
++        let mut f = fixture();
++        symlink("git", f.policy.git_dir().join("git-upload-archive")).unwrap();
++        symlink(f.root.join("a.git"), f.root.join("link.git")).unwrap();
++        f.policy = f.policy.clone().with_repositories(&publish(&f, PUBLIC)).unwrap();
++        f
+     }
+ 
+     #[test]
+@@ -463,7 +602,7 @@ mod tests {
+         ] {
+             assert!(authorize(&f, command, GitAccess::Write).is_err(), "{command:?}");
+         }
+-        assert!(f.policy.authorize(b"git-upload-pack '\xff.git'", Some(GitAccess::Read)).is_err());
++        assert!(f.policy.authorize(b"git-upload-pack '\xff.git'", &granted(GitAccess::Read)).is_err());
+         let long = format!("git-upload-pack '{}'", "a".repeat(5000));
+         assert!(authorize(&f, &long, GitAccess::Read).is_err());
+     }
+@@ -548,7 +687,127 @@ mod tests {
+         let f = fixture();
+         assert_eq!(authorize(&f, "git-receive-pack 'a.git'", GitAccess::Read), Err(PolicyError::Denied));
+         assert!(authorize(&f, "git-upload-pack 'a.git'", GitAccess::Write).is_ok());
+-        assert_eq!(f.policy.authorize(b"git-upload-pack 'a.git'", None), Err(PolicyError::Denied));
++        assert_eq!(f.policy.authorize(b"git-upload-pack 'a.git'", &KeyOptions::default()), Err(PolicyError::Denied));
++    }
++
++    #[test]
++    fn public_names_reach_their_directory_in_every_accepted_spelling() {
++        let f = public_fixture();
++        let key = scoped(r#"git-write="*""#);
++        for (argument, directory) in [
++            ("/alice/site.git", "a.git"),
++            ("/alice/site", "a.git"),
++            ("alice/site.git", "a.git"),
++            ("/Alice/SITE.GIT", "a.git"),
++            ("a.git", "a.git"),
++            ("/alice/.tools", "team/b.git"),
++        ] {
++            for service in ["git-upload-pack", "git-receive-pack", "git-upload-archive"] {
++                let command = format!("{service} '{argument}'");
++                let parsed = f.policy.authorize(command.as_bytes(), &key).unwrap();
++                assert_eq!(parsed.args.last().unwrap(), f.root.join(directory).as_os_str(), "{command}");
++                assert_eq!(parsed.program, f.policy.git_dir().join(service));
++            }
++        }
++    }
++
++    #[test]
++    fn names_outside_the_repositories_file_are_not_found() {
++        let f = public_fixture();
++        let key = scoped(r#"git-write="*""#);
++        for argument in [
++            "team/b.git", "/team/b", "link.git", "alice/gone", "alice/link", "alice/site/", "alice/site.git/",
++            "alice//site", "//alice/site", "alice/site.git.git", "alice/../a.git", "../a.git", "./a", "alice",
++            "alice/site.git/objects", "", "/", "~/a.git", ".git",
++        ] {
++            for service in ["git-upload-pack", "git-receive-pack", "git-upload-archive"] {
++                let command = format!("{service} '{argument}'");
++                assert_eq!(f.policy.authorize(command.as_bytes(), &key), Err(PolicyError::NotFound), "{command}");
++            }
++        }
++    }
++
++    #[test]
++    fn a_scope_limits_a_key_to_its_repositories() {
++        let f = public_fixture();
++        let run = |service: &str, name: &str, options: &str| {
++            f.policy.authorize(format!("{service} '{name}'").as_bytes(), &scoped(options)).map(|_| ())
++        };
++        let mixed = r#"git-read="a.git",git-write="team/b.git""#;
++        assert_eq!(run("git-upload-pack", "alice/site", mixed), Ok(()));
++        assert_eq!(run("git-upload-archive", "a", mixed), Ok(()));
++        assert_eq!(run("git-receive-pack", "alice/site", mixed), Err(PolicyError::Denied));
++        assert_eq!(run("git-receive-pack", "alice/.tools", mixed), Ok(()));
++        assert_eq!(run("git-upload-pack", "alice/.tools", mixed), Ok(()));
++        for name in ["alice/site", "ALICE/Site.git", "a", "/a.git"] {
++            for service in ["git-upload-pack", "git-receive-pack", "git-upload-archive"] {
++                assert_eq!(run(service, name, r#"git-write="team/b.git""#), Err(PolicyError::Denied), "{service} {name}");
++            }
++        }
++    }
++
++    #[test]
++    fn a_key_without_a_scope_is_never_treated_as_unlimited() {
++        let f = public_fixture();
++        for key in [KeyOptions::default(), granted(GitAccess::Read), granted(GitAccess::Write)] {
++            assert_eq!(f.policy.authorize(b"git-upload-pack 'a'", &key), Err(PolicyError::Denied));
++        }
++        let open = fixture();
++        let limited = scoped(r#"git-write="*""#);
++        assert_eq!(open.policy.authorize(b"git-upload-pack 'a.git'", &limited), Err(PolicyError::Denied));
++    }
++
++    #[test]
++    fn a_changed_repositories_file_applies_to_the_next_command() {
++        let f = public_fixture();
++        let key = scoped(r#"git-read="*""#);
++        let fetch = |name: &str| f.policy.authorize(format!("git-upload-pack '{name}'").as_bytes(), &key).map(|_| ());
++        let file = publish(&f, r#""alice/renamed" = "a.git""#);
++        assert_eq!(fetch("alice/renamed"), Ok(()));
++        assert_eq!(fetch("alice/site"), Err(PolicyError::NotFound));
++        publish(&f, "\"alice/renamed\" = ");
++        assert!(matches!(fetch("alice/renamed"), Err(PolicyError::Config(_))));
++        fs::remove_file(&file).unwrap();
++        assert!(matches!(fetch("alice/renamed"), Err(PolicyError::Config(_))));
++    }
++
++    #[test]
++    fn unsafe_or_malformed_repositories_files_are_rejected() {
++        let f = public_fixture();
++        let load = |file: &Path| f.policy.clone().with_repositories(file).and_then(|policy| policy.check_repositories());
++        assert_eq!(load(&publish(&f, "")), Ok(()));
++        for text in [
++            "garbage",
++            r#""alice/site" = 1"#,
++            r#""alice/site" = ["a.git"]"#,
++            "[alice]\nsite = \"a.git\"",
++            "\"a\" = \"a.git\"\n\"a\" = \"b.git\"",
++            "\"a\" = \"a.git\"\n\"A\" = \"b.git\"",
++            r#""alice/site.git" = "a.git""#,
++            r#""/alice/site" = "a.git""#,
++            r#""alice/../site" = "a.git""#,
++            r#""alice/si te" = "a.git""#,
++            r#""" = "a.git""#,
++            r#""a" = "/a.git""#,
++            r#""a" = "../a.git""#,
++            r#""a" = "*""#,
++            r#""a" = """#,
++        ] {
++            assert!(matches!(load(&publish(&f, text)), Err(PolicyError::Config(_))), "accepted {text}");
++        }
++
++        let file = publish(&f, PUBLIC);
++        let link = file.with_file_name("link.toml");
++        symlink(&file, &link).unwrap();
++        assert!(load(&link).is_err());
++        assert!(load(Path::new("repositories.toml")).is_err());
++        assert!(load(&file.with_file_name("missing.toml")).is_err());
++        assert!(load(&f.root).is_err());
++        fs::set_permissions(&file, fs::Permissions::from_mode(0o620)).unwrap();
++        assert!(load(&file).is_err());
++        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
++        fs::remove_file(f.policy.git_dir().join("git-upload-archive")).unwrap();
++        assert!(load(&file).is_err());
+     }
+ 
+     #[test]
+diff --git a/oxish/src/lib.rs b/oxish/src/lib.rs
+index 78a4ee051c18c53b4e34fdba4b2613cf26b25a8d..1a78eebd7b89fb04c8fdfdf04a5554b7b9ff15bb 100644
+--- a/oxish/src/lib.rs
++++ b/oxish/src/lib.rs
+@@ -12,7 +12,6 @@ pub use graviola::DEFAULT_PROVIDER;
+ use proto::{
+     Completion, Decode, Decoded, Encode, HostKeys, Identification, IdentificationError, Ignore,
+     IncomingPacket, PROTOCOL, ProtoError, ReadState, ServerHostKey, SessionHostKey, WriteState,
+-    auth::KeyOptions,
+     crypto::{CryptoError, CryptoProvider, Digest, HandshakeBuffer, KeyLengths, KeySourceSide},
+     key_exchange::{
+         Established, Identities, InitialKeyExchangeState, KeyExchangeOutput, StrictKeyExchange,
+@@ -27,8 +26,11 @@ mod cpu;
+ pub use cpu::{MissingCpuFeature, require_supported_cpu};
+ mod host_keys;
+ pub use host_keys::load_host_keys;
++mod private_file;
+ mod git;
+-pub use git::{GitAccess, GitCommand, GitPolicy, GitService, PolicyError, validate_protocol};
++pub use git::{
++    GitAccess, GitCommand, GitPolicy, GitScope, GitService, KeyOptions, PolicyError, validate_protocol,
++};
+ mod authentication;
+ pub use authentication::{Account, AuthError, Username};
+ mod login;
+diff --git a/oxish/src/login.rs b/oxish/src/login.rs
+index 09b8673a495af4f1ea163c41dc522f1631a9ffcb..af6dffd56f715a877c244f593419571abd6ce374 100644
+--- a/oxish/src/login.rs
++++ b/oxish/src/login.rs
+@@ -15,7 +15,7 @@ use proto::{
+ };
+ 
+ use crate::{
+-    authentication::{read_trusted_bytes, read_trusted_file},
++    private_file::{read_trusted_bytes, read_trusted_file},
+     sftp::{Engine, Owner},
+ };
+ 
+@@ -63,7 +63,7 @@ impl LoginAccounts {
+                 path.display()
+             );
+             anyhow::ensure!(
+-                key.options.git_access.is_none(),
++                key.options.git_access.is_none() && key.options.git_scope.is_none(),
+                 "{}:{number}: options are not accepted in the accounts file",
+                 path.display()
+             );
+@@ -493,6 +493,14 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn accounts_file_refuses_git_scopes() {
++        for options in [r#"git-access="read""#, r#"git-read="*""#, r#"git-write="a.git""#] {
++            let line = format!("alice {options} {KEY}\n");
++            assert!(load(&line, 0o600).is_err(), "accepted {options}");
++        }
++    }
++
+     #[test]
+     fn accounts_file_must_not_be_a_symlink_or_in_an_open_directory() {
+         use std::os::unix::fs::{PermissionsExt as _, symlink};
+diff --git a/oxish/src/private_file.rs b/oxish/src/private_file.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a86b894b317437817391dbb608b1f7f0804a7dcc
+--- /dev/null
++++ b/oxish/src/private_file.rs
+@@ -0,0 +1,71 @@
++use std::{
++    fs::{self, Metadata, OpenOptions},
++    io::Read as _,
++    os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
++    path::Path,
++};
++
++use anyhow::Context as _;
++
++/// Largest private file read into memory, in bytes
++const MAX_FILE_BYTES: u64 = 1 << 20;
++
++/// Read a file that only the server's owner can have written
++///
++/// The file and its directory must belong to the server user and not be writable by anyone
++/// else, and the file must not be a symlink.
++pub(crate) fn read_private_file(path: &Path, what: &str) -> anyhow::Result<String> {
++    read_trusted_file(path, what, false)
++}
++
++/// Read a small configuration file that must not be controllable by anyone else
++///
++/// The file and its directory must belong to the server user (or, with `root_may_own`, to root)
++/// and not be writable by group or others; the file must be a regular file and not a symlink.
++pub(crate) fn read_trusted_file(path: &Path, what: &str, root_may_own: bool) -> anyhow::Result<String> {
++    let contents = read_trusted_bytes(path, what, root_may_own)?;
++    String::from_utf8(contents).with_context(|| format!("{} is not valid UTF-8", path.display()))
++}
++
++/// [`read_trusted_file`] without requiring the contents to be text
++pub(crate) fn read_trusted_bytes(path: &Path, what: &str, root_may_own: bool) -> anyhow::Result<Vec<u8>> {
++    let parent = match path.parent() {
++        Some(parent) if !parent.as_os_str().is_empty() => parent,
++        _ => Path::new("."),
++    };
++    check_owner_and_mode(
++        &fs::metadata(parent).with_context(|| format!("{what} directory"))?,
++        parent,
++        root_may_own,
++    )?;
++
++    let mut file = OpenOptions::new()
++        .read(true)
++        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
++        .open(path)
++        .with_context(|| format!("failed to open {what} file `{}`", path.display()))?;
++    let meta = file.metadata()?;
++    anyhow::ensure!(meta.is_file(), "{} is not a regular file", path.display());
++    check_owner_and_mode(&meta, path, root_may_own)?;
++    anyhow::ensure!(meta.len() <= MAX_FILE_BYTES, "{} is too large", path.display());
++
++    let mut contents = Vec::new();
++    file.read_to_end(&mut contents)
++        .with_context(|| format!("failed to read `{}`", path.display()))?;
++    Ok(contents)
++}
++
++/// Refuse a file or directory that someone else could have changed
++///
++/// It must belong to the server user (or, with `root_may_own`, to root) and not be writable by
++/// group or others.
++pub(crate) fn check_owner_and_mode(meta: &Metadata, name: &Path, root_may_own: bool) -> anyhow::Result<()> {
++    let euid = rustix::process::geteuid().as_raw();
++    let owned = meta.uid() == euid || (root_may_own && meta.uid() == 0);
++    anyhow::ensure!(
++        owned && meta.mode() & 0o022 == 0,
++        "{} must be owned by the server user and not writable by others",
++        name.display()
++    );
++    Ok(())
++}
+diff --git a/oxish/src/server.rs b/oxish/src/server.rs
+index 7d4c017e64602d0f4d139033b1e254a441681026..8ab666cac927830d155d6865b0465ce3a46dd19e 100644
+--- a/oxish/src/server.rs
++++ b/oxish/src/server.rs
+@@ -58,6 +58,17 @@ impl Server {
+             rustix::process::geteuid().as_raw() != 0,
+             "refusing to run as root; use a dedicated unprivileged Git account"
+         );
++        policy.check_repositories()?;
++        match policy.repositories() {
++            Some(_) => anyhow::ensure!(
++                account.keys.iter().all(|key| key.options.git_scope.is_some()),
++                "with a repositories file every key needs a git-read or git-write scope"
++            ),
++            None => anyhow::ensure!(
++                account.keys.iter().all(|key| key.options.git_scope.is_none()),
++                "a git-read or git-write scope needs a repositories file"
++            ),
++        }
+         Ok(Self::with_mode(provider, host_keys, session, Mode::Git { account, policy }))
+     }
+ 
+@@ -292,10 +303,16 @@ impl Server {
+     /// The arguments that tell the session process what to serve
+     async fn session_args(&self, user: &str) -> anyhow::Result<Vec<OsString>> {
+         match &self.mode {
+-            Mode::Git { policy, .. } => Ok(vec![
+-                policy.repo_root().as_os_str().to_owned(),
+-                policy.git_dir().as_os_str().to_owned(),
+-            ]),
++            Mode::Git { policy, .. } => {
++                let mut args = vec![
++                    policy.repo_root().as_os_str().to_owned(),
++                    policy.git_dir().as_os_str().to_owned(),
++                ];
++                if let Some(file) = policy.repositories() {
++                    args.push(file.as_os_str().to_owned());
++                }
++                Ok(args)
++            }
+             Mode::Login { policy, .. } => {
+                 let (database, name, session) = (policy.database(), user.to_owned(), self.session.clone());
+                 // A root listener executes this binary: check it again at every login, not only at startup.
+diff --git a/oxish/src/session/connections.rs b/oxish/src/session/connections.rs
+index 8942520fdb674d9df265bf8af07823d53b814f2d..5c2ce8af8a1f6af0d79a5b13103d9498e603cd89 100644
+--- a/oxish/src/session/connections.rs
++++ b/oxish/src/session/connections.rs
+@@ -150,7 +150,7 @@ impl Channels {
+                     warn!("rejecting second exec request on a channel");
+                     false
+                 } else if let Ok(permit) = processes.try_acquire_owned() {
+-                    match grant.policy.authorize(exec.command, grant.options.git_access) {
++                    match grant.policy.authorize(exec.command, grant.options) {
+                         Ok(command) => match Process::spawn_git(&command, channel.protocol, permit) {
+                             Ok(process) => {
+                                 info!(service = ?command.service, "running git command");
+@@ -943,6 +943,7 @@ pub fn fuzz_channel_state(data: &[u8]) {
+     let fixture = fuzz_fixture();
+     let options = KeyOptions {
+         git_access: Some(GitAccess::Read),
++        git_scope: None,
+     };
+     let grant = Grant {
+         policy: &fixture.policy,
+@@ -1185,6 +1186,7 @@ mod tests {
+         let policy = GitPolicy::new(&repos, &bin).unwrap();
+         let options = KeyOptions {
+             git_access: Some(GitAccess::Read),
++            git_scope: None,
+         };
+         let grant = Grant {
+             policy: &policy,
+diff --git a/oxish/src/tests.rs b/oxish/src/tests.rs
+index 8234e80e0140e43212c65515ea23cd4b1fa432ef..bbe8904fa51492bcca5aaea8237601025c0189f6 100644
+--- a/oxish/src/tests.rs
++++ b/oxish/src/tests.rs
+@@ -108,6 +108,7 @@ export PATH
+ case "$0" in
+     *git-upload-pack) exec "@GIT@" upload-pack "$@" ;;
+     *git-receive-pack) exec "@GIT@" receive-pack "$@" ;;
++    *git-upload-archive) exec "@GIT@" upload-archive "$@" ;;
+     *) exec "@GIT@" "$@" ;;
+ esac
+ "#;
+@@ -144,6 +145,7 @@ impl World {
+         fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755))?;
+         symlink("git", bin.join("git-upload-pack"))?;
+         symlink("git", bin.join("git-receive-pack"))?;
++        symlink("git", bin.join("git-upload-archive"))?;
+ 
+         Ok(Self {
+             key: base.join("client_key"),
+@@ -204,6 +206,42 @@ impl World {
+         Ok((client, ServerGuard(task)))
+     }
+ 
++    /// Serve the public names in `names`, with one client key per `scopes` entry
++    async fn serve_names(&self, names: &str, scopes: &[&str]) -> anyhow::Result<(Vec<PathBuf>, SocketAddr, ServerGuard)> {
++        let provider = graviola::DEFAULT_PROVIDER;
++        let file = self.base().join("repositories.toml");
++        fs::write(&file, names)?;
++        fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
++
++        let (mut paths, mut keys) = (Vec::new(), Vec::new());
++        for (index, scope) in scopes.iter().enumerate() {
++            let path = self.base().join(format!("scoped_key_{index}"));
++            let status = Command::new("ssh-keygen")
++                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
++                .arg(&path)
++                .status()
++                .await?;
++            anyhow::ensure!(status.success(), "ssh-keygen failed");
++            let public = fs::read_to_string(path.with_extension("pub"))?;
++            let key = AuthorizedKey::from_str(&format!("{scope} {public}"), provider);
++            keys.push(key.context("failed to parse a scoped key")?);
++            paths.push(path);
++        }
++
++        let (_, pkcs8) = provider.generate_signing_key(&PublicKeyAlgorithm::Ed25519)?;
++        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
++        let addr = listener.local_addr()?;
++        let server = Arc::new(Server::new(
++            Account::new(Username::try_from(USER.to_owned())?, keys),
++            HostKeys::new([Zeroizing::new(pkcs8)].into_iter(), provider)?,
++            SESSION_BINARY.get_or_try_init(build_session_binary).await.cloned()?,
++            GitPolicy::new(&self.repos, &self.bin)?.with_repositories(&file)?,
++            provider,
++        )?);
++        let task = tokio::spawn(async move { server.run(listener).await });
++        Ok((paths, addr, ServerGuard(task)))
++    }
++
+     /// Generate the client key and the account that accepts it
+     async fn account(
+         &self,
+@@ -845,6 +883,23 @@ async fn subsystem_requests_are_refused() {
+     }
+ }
+ 
++#[tokio::test]
++async fn scoped_key_cannot_open_a_login_session_or_sftp() {
++    let world = script_world("echo SHOULD-NOT-RUN").await;
++    let (keys, addr, _guard) = world.serve_names(NAMES, &[r#"git-write="*""#]).await.unwrap();
++
++    let run = CliClient::new(addr, &keys[0]).run(None, b"echo login-ran\nexit\n").await.unwrap();
++    assert!(!run.status.success(), "a scoped key opened a login shell");
++    assert!(!run.stdout().contains("login-ran"), "{}", run.stdout());
++
++    let mut client = CliClient::new(addr, &keys[0]);
++    client.cmd.arg("-s");
++    let run = client.run(Some("sftp"), &[0, 0, 0, 5, 1, 0, 0, 0, 3]).await.unwrap();
++    assert!(!run.status.success(), "sftp was served to a scoped key");
++    assert!(run.stdout.is_empty(), "{:?}", run.stdout);
++    assert!(run.stderr.contains("subsystem request failed"), "{}", run.stderr);
++}
++
+ #[tokio::test]
+ async fn only_validated_git_protocol_reaches_the_command() {
+     let world = script_world(r#"echo "protocol=[$GIT_PROTOCOL] foo=[$FOO] path=[$PATH]""#).await;
+@@ -903,6 +958,11 @@ async fn seeded_repo(world: &World, name: &str, extra_bytes: usize) -> (PathBuf,
+     (work, sha)
+ }
+ 
++async fn seeded_repo_into(seed: &Path, world: &World, name: &str) {
++    let bare = world.bare_repo(name).await.unwrap();
++    git(seed, &["push", "-q", bare.to_str().unwrap(), "main", "v1"]).await.unwrap();
++}
++
+ async fn git_over_ssh(client: &CliClient, dir: &Path, args: &[&str]) -> anyhow::Result<String> {
+     let output = Command::new("git")
+         .arg("-C")
+@@ -987,6 +1047,111 @@ async fn exec_git_push_with_read_key_fails_with_a_diagnostic() {
+     assert!(error.to_string().contains("access denied"), "{error}");
+ }
+ 
++const NAMES: &str = r#"
++"alice/site" = "a.git"
++"bob/tools" = "b.git"
++"bob/link" = "link.git"
++"#;
++
++#[tokio::test]
++async fn scoped_keys_reach_only_their_repositories_under_public_names() {
++    subscribe();
++    let world = World::new(Programs::System).await.unwrap();
++    let (seed, sha) = seeded_repo(&world, "a.git", 0).await;
++    seeded_repo_into(&seed, &world, "b.git").await;
++    let (keys, addr, _guard) = world
++        .serve_names(NAMES, &[r#"git-write="a.git""#, r#"git-read="a.git",git-write="b.git""#])
++        .await
++        .unwrap();
++    let alice = CliClient::new(addr, &keys[0]);
++    let bob = CliClient::new(addr, &keys[1]);
++    let base = world.base();
++
++    for (client, name) in [(&alice, "alice/site.git"), (&bob, "alice/site"), (&bob, "bob/tools.git"), (&bob, "Bob/Tools")] {
++        let clone = tempfile::tempdir_in(&base).unwrap();
++        let url = client.url(name);
++        git_over_ssh(client, &base, &["clone", "-q", &url, clone.path().to_str().unwrap()]).await.unwrap();
++        assert_eq!(git_output(clone.path(), &["rev-parse", "HEAD"]).await.unwrap(), sha, "{name}");
++        git_over_ssh(client, clone.path(), &["fetch", "-q", "origin"]).await.unwrap();
++        let archive = base.join("archive.tar");
++        let output = format!("--output={}", archive.display());
++        git_over_ssh(client, &base, &["archive", &format!("--remote={url}"), &output, "main"]).await.unwrap();
++        assert!(fs::metadata(&archive).unwrap().len() > 1024, "{name}");
++        fs::remove_file(&archive).unwrap();
++    }
++
++    git_over_ssh(&alice, &seed, &["push", "-q", &alice.url("alice/site"), "main:by-alice"]).await.unwrap();
++    git_over_ssh(&bob, &seed, &["push", "-q", &bob.url("bob/tools.git"), "main:by-bob"]).await.unwrap();
++
++    for (client, name) in [(&alice, "bob/tools.git"), (&bob, "alice/site")] {
++        let url = client.url(name);
++        let error = git_over_ssh(client, &seed, &["push", "-q", &url, "main:refused"]).await.unwrap_err();
++        assert!(error.to_string().contains("not found or access denied"), "{error}");
++    }
++    for bare in ["a.git", "b.git"] {
++        let branches = git_output(&world.repos.join(bare), &["branch", "--list", "refused"]).await.unwrap();
++        assert_eq!(branches, "", "{bare}");
++    }
++}
++
++#[tokio::test]
++async fn a_refused_repository_answers_like_a_missing_one() {
++    subscribe();
++    let world = World::new(Programs::System).await.unwrap();
++    let (seed, _) = seeded_repo(&world, "a.git", 0).await;
++    seeded_repo_into(&seed, &world, "b.git").await;
++    symlink(world.repos.join("b.git"), world.repos.join("link.git")).unwrap();
++    let (keys, addr, _guard) = world.serve_names(NAMES, &[r#"git-write="a.git,link.git""#]).await.unwrap();
++
++    for service in ["git-upload-pack", "git-receive-pack", "git-upload-archive"] {
++        let answer = async |name: &str| {
++            let run = CliClient::new(addr, &keys[0]).run(Some(&format!("{service} '{name}'")), b"").await.unwrap();
++            (run.status.code(), run.stdout(), run.stderr)
++        };
++        let missing = answer("/bob/absent.git").await;
++        assert_eq!(missing.0, Some(1));
++        for name in [
++            "/bob/tools.git", "/bob/tools", "/BOB/Tools.git", "/bob/tools/", "/bob/tools.git/", "/b.git", "b",
++            "/bob/link", "/link.git", "/alice/../bob/tools", "/alice/site/../../b.git", "//bob/tools", "/bob/tools.git.git",
++        ] {
++            assert_eq!(answer(name).await, missing, "{service} {name}");
++        }
++    }
++}
++
++#[tokio::test]
++async fn a_damaged_repositories_file_refuses_each_command_until_it_is_repaired() {
++    subscribe();
++    let world = World::new(Programs::System).await.unwrap();
++    seeded_repo(&world, "a.git", 0).await;
++    let (keys, addr, _guard) = world.serve_names(NAMES, &[r#"git-read="a.git""#]).await.unwrap();
++    let file = world.base().join("repositories.toml");
++    let run = async || {
++        let run = CliClient::new(addr, &keys[0]).run(Some("git-upload-pack '/alice/site'"), b"0000").await;
++        run.unwrap().status.success()
++    };
++    assert!(run().await);
++    fs::write(&file, "\"alice/site\" =\n").unwrap();
++    assert!(!run().await);
++    fs::remove_file(&file).unwrap();
++    assert!(!run().await);
++    fs::write(&file, NAMES).unwrap();
++    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
++    assert!(run().await);
++}
++
++#[tokio::test]
++async fn every_key_and_the_repositories_file_must_agree_on_scoping() {
++    let world = script_world("echo RAN").await;
++    assert!(world.serve_names(NAMES, &[r#"git-read="*""#]).await.is_ok());
++    let world = script_world("echo RAN").await;
++    let unscoped = world.serve_names(NAMES, &[r#"git-read="*""#, r#"git-access="write""#]).await;
++    assert!(unscoped.err().unwrap().to_string().contains("every key needs"));
++    let world = script_world("echo RAN").await;
++    let malformed = world.serve_names("\"alice/site\"", &[r#"git-read="*""#]).await;
++    assert!(malformed.is_err());
++}
++
+ #[test]
+ fn session_state_round_trip() {
+     use crate::DEFAULT_PROVIDER;
+@@ -1027,6 +1192,7 @@ fn session_state_round_trip() {
+         read_buf: b"pipelined".to_vec(),
+         options: KeyOptions {
+             git_access: Some(GitAccess::Read),
++            git_scope: None,
+         },
+     };
+ 
+diff --git a/oxish/src/unix/mod.rs b/oxish/src/unix/mod.rs
+index 2b2f8df02e30e6a2cc231dead8784f1ba7fc75df..f0340a2a64be53b42d60d455f48bd5f0ac5e6926 100644
+--- a/oxish/src/unix/mod.rs
++++ b/oxish/src/unix/mod.rs
+@@ -83,7 +83,7 @@ pub(crate) const HANDOFF_TIMEOUT: Duration = Duration::from_secs(5);
+ ///
+ /// The session process runs with an empty environment and receives the connection and the
+ /// negotiated state over a Unix socket. `args` select what it serves: the validated Git policy
+-/// directories, or a login account (the session process then drops to that account itself).
++/// paths, or a login account (the session process then drops to that account itself).
+ ///
+ /// The handoff is asynchronous and bounded by `handoff_timeout`. A session process that has not
+ /// acknowledged by then (stopped, stuck or dead) is killed and reaped and the connection is

@@ -58,6 +58,17 @@ impl Server {
             rustix::process::geteuid().as_raw() != 0,
             "refusing to run as root; use a dedicated unprivileged Git account"
         );
+        policy.check_repositories()?;
+        match policy.repositories() {
+            Some(_) => anyhow::ensure!(
+                account.keys.iter().all(|key| key.options.git_scope.is_some()),
+                "with a repositories file every key needs a git-read or git-write scope"
+            ),
+            None => anyhow::ensure!(
+                account.keys.iter().all(|key| key.options.git_scope.is_none()),
+                "a git-read or git-write scope needs a repositories file"
+            ),
+        }
         Ok(Self::with_mode(provider, host_keys, session, Mode::Git { account, policy }))
     }
 
@@ -292,10 +303,16 @@ impl Server {
     /// The arguments that tell the session process what to serve
     async fn session_args(&self, user: &str) -> anyhow::Result<Vec<OsString>> {
         match &self.mode {
-            Mode::Git { policy, .. } => Ok(vec![
-                policy.repo_root().as_os_str().to_owned(),
-                policy.git_dir().as_os_str().to_owned(),
-            ]),
+            Mode::Git { policy, .. } => {
+                let mut args = vec![
+                    policy.repo_root().as_os_str().to_owned(),
+                    policy.git_dir().as_os_str().to_owned(),
+                ];
+                if let Some(file) = policy.repositories() {
+                    args.push(file.as_os_str().to_owned());
+                }
+                Ok(args)
+            }
             Mode::Login { policy, .. } => {
                 let (database, name, session) = (policy.database(), user.to_owned(), self.session.clone());
                 // A root listener executes this binary: check it again at every login, not only at startup.

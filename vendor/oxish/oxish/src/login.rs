@@ -15,7 +15,7 @@ use proto::{
 };
 
 use crate::{
-    authentication::{read_trusted_bytes, read_trusted_file},
+    private_file::{read_trusted_bytes, read_trusted_file},
     sftp::{Engine, Owner},
 };
 
@@ -63,7 +63,7 @@ impl LoginAccounts {
                 path.display()
             );
             anyhow::ensure!(
-                key.options.git_access.is_none(),
+                key.options.git_access.is_none() && key.options.git_scope.is_none(),
                 "{}:{number}: options are not accepted in the accounts file",
                 path.display()
             );
@@ -490,6 +490,14 @@ mod tests {
             "alice ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBE4MlZd759Tv7GElTKPf1D0FCmDWB9LEkkWyaP3E8T0H/fKyFnA0e0yBm/XpkG9erfxrcgMkAu1CM3e19g9bZWg=\n".to_owned(),
         ] {
             assert!(load(&bad, 0o600).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn accounts_file_refuses_git_scopes() {
+        for options in [r#"git-access="read""#, r#"git-read="*""#, r#"git-write="a.git""#] {
+            let line = format!("alice {options} {KEY}\n");
+            assert!(load(&line, 0o600).is_err(), "accepted {options}");
         }
     }
 

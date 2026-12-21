@@ -108,6 +108,7 @@ export PATH
 case "$0" in
     *git-upload-pack) exec "@GIT@" upload-pack "$@" ;;
     *git-receive-pack) exec "@GIT@" receive-pack "$@" ;;
+    *git-upload-archive) exec "@GIT@" upload-archive "$@" ;;
     *) exec "@GIT@" "$@" ;;
 esac
 "#;
@@ -144,6 +145,7 @@ impl World {
         fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755))?;
         symlink("git", bin.join("git-upload-pack"))?;
         symlink("git", bin.join("git-receive-pack"))?;
+        symlink("git", bin.join("git-upload-archive"))?;
 
         Ok(Self {
             key: base.join("client_key"),
@@ -202,6 +204,42 @@ impl World {
         let server = Arc::new(server);
         let task = tokio::spawn(async move { server.run(listener).await });
         Ok((client, ServerGuard(task)))
+    }
+
+    /// Serve the public names in `names`, with one client key per `scopes` entry
+    async fn serve_names(&self, names: &str, scopes: &[&str]) -> anyhow::Result<(Vec<PathBuf>, SocketAddr, ServerGuard)> {
+        let provider = graviola::DEFAULT_PROVIDER;
+        let file = self.base().join("repositories.toml");
+        fs::write(&file, names)?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+
+        let (mut paths, mut keys) = (Vec::new(), Vec::new());
+        for (index, scope) in scopes.iter().enumerate() {
+            let path = self.base().join(format!("scoped_key_{index}"));
+            let status = Command::new("ssh-keygen")
+                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+                .arg(&path)
+                .status()
+                .await?;
+            anyhow::ensure!(status.success(), "ssh-keygen failed");
+            let public = fs::read_to_string(path.with_extension("pub"))?;
+            let key = AuthorizedKey::from_str(&format!("{scope} {public}"), provider);
+            keys.push(key.context("failed to parse a scoped key")?);
+            paths.push(path);
+        }
+
+        let (_, pkcs8) = provider.generate_signing_key(&PublicKeyAlgorithm::Ed25519)?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let addr = listener.local_addr()?;
+        let server = Arc::new(Server::new(
+            Account::new(Username::try_from(USER.to_owned())?, keys),
+            HostKeys::new([Zeroizing::new(pkcs8)].into_iter(), provider)?,
+            SESSION_BINARY.get_or_try_init(build_session_binary).await.cloned()?,
+            GitPolicy::new(&self.repos, &self.bin)?.with_repositories(&file)?,
+            provider,
+        )?);
+        let task = tokio::spawn(async move { server.run(listener).await });
+        Ok((paths, addr, ServerGuard(task)))
     }
 
     /// Generate the client key and the account that accepts it
@@ -846,6 +884,23 @@ async fn subsystem_requests_are_refused() {
 }
 
 #[tokio::test]
+async fn scoped_key_cannot_open_a_login_session_or_sftp() {
+    let world = script_world("echo SHOULD-NOT-RUN").await;
+    let (keys, addr, _guard) = world.serve_names(NAMES, &[r#"git-write="*""#]).await.unwrap();
+
+    let run = CliClient::new(addr, &keys[0]).run(None, b"echo login-ran\nexit\n").await.unwrap();
+    assert!(!run.status.success(), "a scoped key opened a login shell");
+    assert!(!run.stdout().contains("login-ran"), "{}", run.stdout());
+
+    let mut client = CliClient::new(addr, &keys[0]);
+    client.cmd.arg("-s");
+    let run = client.run(Some("sftp"), &[0, 0, 0, 5, 1, 0, 0, 0, 3]).await.unwrap();
+    assert!(!run.status.success(), "sftp was served to a scoped key");
+    assert!(run.stdout.is_empty(), "{:?}", run.stdout);
+    assert!(run.stderr.contains("subsystem request failed"), "{}", run.stderr);
+}
+
+#[tokio::test]
 async fn only_validated_git_protocol_reaches_the_command() {
     let world = script_world(r#"echo "protocol=[$GIT_PROTOCOL] foo=[$FOO] path=[$PATH]""#).await;
     world.bare_repo("a.git").await.unwrap();
@@ -901,6 +956,11 @@ async fn seeded_repo(world: &World, name: &str, extra_bytes: usize) -> (PathBuf,
     git(&work, &["push", "-q", bare.to_str().unwrap(), "main", "v1"]).await.unwrap();
     let sha = git_output(&work, &["rev-parse", "HEAD"]).await.unwrap();
     (work, sha)
+}
+
+async fn seeded_repo_into(seed: &Path, world: &World, name: &str) {
+    let bare = world.bare_repo(name).await.unwrap();
+    git(seed, &["push", "-q", bare.to_str().unwrap(), "main", "v1"]).await.unwrap();
 }
 
 async fn git_over_ssh(client: &CliClient, dir: &Path, args: &[&str]) -> anyhow::Result<String> {
@@ -987,6 +1047,111 @@ async fn exec_git_push_with_read_key_fails_with_a_diagnostic() {
     assert!(error.to_string().contains("access denied"), "{error}");
 }
 
+const NAMES: &str = r#"
+"alice/site" = "a.git"
+"bob/tools" = "b.git"
+"bob/link" = "link.git"
+"#;
+
+#[tokio::test]
+async fn scoped_keys_reach_only_their_repositories_under_public_names() {
+    subscribe();
+    let world = World::new(Programs::System).await.unwrap();
+    let (seed, sha) = seeded_repo(&world, "a.git", 0).await;
+    seeded_repo_into(&seed, &world, "b.git").await;
+    let (keys, addr, _guard) = world
+        .serve_names(NAMES, &[r#"git-write="a.git""#, r#"git-read="a.git",git-write="b.git""#])
+        .await
+        .unwrap();
+    let alice = CliClient::new(addr, &keys[0]);
+    let bob = CliClient::new(addr, &keys[1]);
+    let base = world.base();
+
+    for (client, name) in [(&alice, "alice/site.git"), (&bob, "alice/site"), (&bob, "bob/tools.git"), (&bob, "Bob/Tools")] {
+        let clone = tempfile::tempdir_in(&base).unwrap();
+        let url = client.url(name);
+        git_over_ssh(client, &base, &["clone", "-q", &url, clone.path().to_str().unwrap()]).await.unwrap();
+        assert_eq!(git_output(clone.path(), &["rev-parse", "HEAD"]).await.unwrap(), sha, "{name}");
+        git_over_ssh(client, clone.path(), &["fetch", "-q", "origin"]).await.unwrap();
+        let archive = base.join("archive.tar");
+        let output = format!("--output={}", archive.display());
+        git_over_ssh(client, &base, &["archive", &format!("--remote={url}"), &output, "main"]).await.unwrap();
+        assert!(fs::metadata(&archive).unwrap().len() > 1024, "{name}");
+        fs::remove_file(&archive).unwrap();
+    }
+
+    git_over_ssh(&alice, &seed, &["push", "-q", &alice.url("alice/site"), "main:by-alice"]).await.unwrap();
+    git_over_ssh(&bob, &seed, &["push", "-q", &bob.url("bob/tools.git"), "main:by-bob"]).await.unwrap();
+
+    for (client, name) in [(&alice, "bob/tools.git"), (&bob, "alice/site")] {
+        let url = client.url(name);
+        let error = git_over_ssh(client, &seed, &["push", "-q", &url, "main:refused"]).await.unwrap_err();
+        assert!(error.to_string().contains("not found or access denied"), "{error}");
+    }
+    for bare in ["a.git", "b.git"] {
+        let branches = git_output(&world.repos.join(bare), &["branch", "--list", "refused"]).await.unwrap();
+        assert_eq!(branches, "", "{bare}");
+    }
+}
+
+#[tokio::test]
+async fn a_refused_repository_answers_like_a_missing_one() {
+    subscribe();
+    let world = World::new(Programs::System).await.unwrap();
+    let (seed, _) = seeded_repo(&world, "a.git", 0).await;
+    seeded_repo_into(&seed, &world, "b.git").await;
+    symlink(world.repos.join("b.git"), world.repos.join("link.git")).unwrap();
+    let (keys, addr, _guard) = world.serve_names(NAMES, &[r#"git-write="a.git,link.git""#]).await.unwrap();
+
+    for service in ["git-upload-pack", "git-receive-pack", "git-upload-archive"] {
+        let answer = async |name: &str| {
+            let run = CliClient::new(addr, &keys[0]).run(Some(&format!("{service} '{name}'")), b"").await.unwrap();
+            (run.status.code(), run.stdout(), run.stderr)
+        };
+        let missing = answer("/bob/absent.git").await;
+        assert_eq!(missing.0, Some(1));
+        for name in [
+            "/bob/tools.git", "/bob/tools", "/BOB/Tools.git", "/bob/tools/", "/bob/tools.git/", "/b.git", "b",
+            "/bob/link", "/link.git", "/alice/../bob/tools", "/alice/site/../../b.git", "//bob/tools", "/bob/tools.git.git",
+        ] {
+            assert_eq!(answer(name).await, missing, "{service} {name}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_damaged_repositories_file_refuses_each_command_until_it_is_repaired() {
+    subscribe();
+    let world = World::new(Programs::System).await.unwrap();
+    seeded_repo(&world, "a.git", 0).await;
+    let (keys, addr, _guard) = world.serve_names(NAMES, &[r#"git-read="a.git""#]).await.unwrap();
+    let file = world.base().join("repositories.toml");
+    let run = async || {
+        let run = CliClient::new(addr, &keys[0]).run(Some("git-upload-pack '/alice/site'"), b"0000").await;
+        run.unwrap().status.success()
+    };
+    assert!(run().await);
+    fs::write(&file, "\"alice/site\" =\n").unwrap();
+    assert!(!run().await);
+    fs::remove_file(&file).unwrap();
+    assert!(!run().await);
+    fs::write(&file, NAMES).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(run().await);
+}
+
+#[tokio::test]
+async fn every_key_and_the_repositories_file_must_agree_on_scoping() {
+    let world = script_world("echo RAN").await;
+    assert!(world.serve_names(NAMES, &[r#"git-read="*""#]).await.is_ok());
+    let world = script_world("echo RAN").await;
+    let unscoped = world.serve_names(NAMES, &[r#"git-read="*""#, r#"git-access="write""#]).await;
+    assert!(unscoped.err().unwrap().to_string().contains("every key needs"));
+    let world = script_world("echo RAN").await;
+    let malformed = world.serve_names("\"alice/site\"", &[r#"git-read="*""#]).await;
+    assert!(malformed.is_err());
+}
+
 #[test]
 fn session_state_round_trip() {
     use crate::DEFAULT_PROVIDER;
@@ -1027,6 +1192,7 @@ fn session_state_round_trip() {
         read_buf: b"pipelined".to_vec(),
         options: KeyOptions {
             git_access: Some(GitAccess::Read),
+            git_scope: None,
         },
     };
 

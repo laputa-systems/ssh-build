@@ -83,7 +83,7 @@ pub(crate) const HANDOFF_TIMEOUT: Duration = Duration::from_secs(5);
 ///
 /// The session process runs with an empty environment and receives the connection and the
 /// negotiated state over a Unix socket. `args` select what it serves: the validated Git policy
-/// directories, or a login account (the session process then drops to that account itself).
+/// paths, or a login account (the session process then drops to that account itself).
 ///
 /// The handoff is asynchronous and bounded by `handoff_timeout`. A session process that has not
 /// acknowledged by then (stopped, stuck or dead) is killed and reaped and the connection is

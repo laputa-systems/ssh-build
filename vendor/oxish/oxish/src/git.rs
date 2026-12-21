@@ -12,16 +12,26 @@
 //! component without following symlinks, then the result is checked against the canonical
 //! root. A writer who can replace a directory between that check and Git opening it is
 //! outside the model.
+//!
+//! With a repositories file ([`GitPolicy::with_repositories()`]) the names clients use form a
+//! closed set: the file maps each public name to a directory below the root, and a name it does
+//! not hold is reported as not found without looking at the filesystem. Every key then needs a
+//! scope naming the directories it may read and write. The file is read again for every command,
+//! so a changed mapping applies without a restart; a missing, unsafe or malformed file refuses
+//! every command.
 
 use std::{
+    collections::BTreeMap,
     ffi::OsString,
     fs, io,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
-pub use proto::auth::GitAccess;
+pub use proto::auth::{GitAccess, GitScope, KeyOptions};
 use thiserror::Error;
+
+use crate::private_file::read_private_file;
 
 /// Longest accepted `exec` command, in bytes
 const MAX_COMMAND_LEN: usize = 4096;
@@ -37,6 +47,8 @@ pub enum GitService {
     UploadPack,
     /// `git-receive-pack`: push
     ReceivePack,
+    /// `git-upload-archive`: `git archive --remote`, only served with a repositories file
+    UploadArchive,
 }
 
 impl GitService {
@@ -44,6 +56,7 @@ impl GitService {
         match word {
             "git-upload-pack" => Some(Self::UploadPack),
             "git-receive-pack" => Some(Self::ReceivePack),
+            "git-upload-archive" => Some(Self::UploadArchive),
             _ => None,
         }
     }
@@ -52,12 +65,13 @@ impl GitService {
         match self {
             Self::UploadPack => "git-upload-pack",
             Self::ReceivePack => "git-receive-pack",
+            Self::UploadArchive => "git-upload-archive",
         }
     }
 
     fn required_access(self) -> GitAccess {
         match self {
-            Self::UploadPack => GitAccess::Read,
+            Self::UploadPack | Self::UploadArchive => GitAccess::Read,
             Self::ReceivePack => GitAccess::Write,
         }
     }
@@ -107,6 +121,7 @@ pub enum PolicyError {
 pub struct GitPolicy {
     repo_root: PathBuf,
     git_dir: PathBuf,
+    repositories: Option<PathBuf>,
 }
 
 impl GitPolicy {
@@ -115,19 +130,36 @@ impl GitPolicy {
         let repo_root = trusted_dir(repo_root, "repository root")?;
         let git_dir = trusted_dir(git_dir, "git directory")?;
         for program in ["git", "git-upload-pack", "git-receive-pack"] {
-            let path = git_dir.join(program);
-            let resolved = fs::canonicalize(&path)
-                .map_err(|error| config(format!("{}: {error}", path.display())))?;
-            if resolved.parent() != Some(&git_dir) {
-                return Err(config(format!("{} resolves outside the git directory", path.display())));
-            }
-            let meta = fs::metadata(&resolved).map_err(|error| config(format!("{}: {error}", resolved.display())))?;
-            if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
-                return Err(config(format!("{} is not an executable file", resolved.display())));
-            }
-            check_owner_and_mode(&resolved, &meta)?;
+            trusted_program(&git_dir, program)?;
         }
-        Ok(Self { repo_root, git_dir })
+        Ok(Self { repo_root, git_dir, repositories: None })
+    }
+
+    /// Serve only the public names in `file`, to keys that carry a repository scope
+    ///
+    /// The file is TOML with one `"public/name" = "directory"` line per name. Names are written
+    /// without `.git`, compared without case, and reached with or without `.git`. Directories are
+    /// relative to the repository root. The file must be as private as the authorized keys file.
+    /// It is read for every command, and while it is missing or malformed every command is refused.
+    pub fn with_repositories(mut self, file: &Path) -> Result<Self, PolicyError> {
+        if !file.is_absolute() {
+            return Err(config("repositories file must be an absolute path".to_owned()));
+        }
+        trusted_program(&self.git_dir, GitService::UploadArchive.program())?;
+        self.repositories = Some(file.to_owned());
+        Ok(self)
+    }
+
+    pub(crate) fn check_repositories(&self) -> Result<(), PolicyError> {
+        match &self.repositories {
+            Some(file) => PublicNames::load(file).map(|_| ()),
+            None => Ok(()),
+        }
+    }
+
+    /// The file of public names, when this policy serves only those
+    pub fn repositories(&self) -> Option<&Path> {
+        self.repositories.as_deref()
     }
 
     /// The canonical repository root
@@ -140,16 +172,33 @@ impl GitPolicy {
         &self.git_dir
     }
 
-    /// Validate an `exec` command for a key with the given access
-    pub fn authorize(&self, command: &[u8], access: Option<GitAccess>) -> Result<GitCommand, PolicyError> {
+    /// Validate an `exec` command for a key with the given options
+    ///
+    /// A key scope only counts with a repositories file and `git-access` only without one, so
+    /// neither can stand in for the other.
+    pub fn authorize(&self, command: &[u8], key: &KeyOptions) -> Result<GitCommand, PolicyError> {
         let command = parse_command(command)?;
         let service = GitService::parse(command.service).ok_or(PolicyError::Service)?;
-        if !access.is_some_and(|granted| granted.allows(service.required_access())) {
-            return Err(PolicyError::Denied);
-        }
-
-        let name = normalize_name(&command.argument)?;
-        let repository = self.resolve(&name)?;
+        let repository = match &self.repositories {
+            Some(file) => {
+                let names = PublicNames::load(file)?;
+                let directory = names.directory(&command.argument).ok_or(PolicyError::NotFound)?;
+                let scope = key.git_scope.as_ref();
+                if !scope.is_some_and(|scope| scope.allows(directory, service.required_access())) {
+                    return Err(PolicyError::Denied);
+                }
+                self.resolve(directory)?
+            }
+            None if service == GitService::UploadArchive => return Err(PolicyError::Service),
+            None => {
+                if key.git_scope.is_some()
+                    || !key.git_access.is_some_and(|granted| granted.allows(service.required_access()))
+                {
+                    return Err(PolicyError::Denied);
+                }
+                self.resolve(&normalize_name(&command.argument)?)?
+            }
+        };
 
         let mut args = Vec::new();
         if service == GitService::UploadPack {
@@ -212,6 +261,47 @@ impl GitPolicy {
         }
         Ok(canonical)
     }
+}
+
+/// The public names clients may use, in lower case, with the directory each one serves
+struct PublicNames(BTreeMap<String, String>);
+
+impl PublicNames {
+    fn load(file: &Path) -> Result<Self, PolicyError> {
+        let refuse = |reason: String| config(format!("repositories file {}: {reason}", file.display()));
+        let text = read_private_file(file, "repositories").map_err(|error| refuse(format!("{error:#}")))?;
+        let entries = toml::from_str::<BTreeMap<String, String>>(&text).map_err(|error| refuse(error.to_string()))?;
+        let mut names = BTreeMap::new();
+        for (name, directory) in entries {
+            if !is_public_name(&name) {
+                return Err(refuse(format!("{name:?} is not a public repository name")));
+            }
+            if directory.starts_with('/') || normalize_name(&directory).is_err() {
+                return Err(refuse(format!("{directory:?} is not a directory below the repository root")));
+            }
+            if names.insert(name.to_ascii_lowercase(), directory).is_some() {
+                return Err(refuse(format!("{name:?} appears twice")));
+            }
+        }
+        Ok(Self(names))
+    }
+
+    fn directory(&self, argument: &str) -> Option<&str> {
+        let name = argument.strip_prefix('/').unwrap_or(argument).to_ascii_lowercase();
+        self.0.get(name.strip_suffix(".git").unwrap_or(&name)).map(String::as_str)
+    }
+}
+
+/// Unlike a directory, a public name may have a component such as `.github`
+fn is_public_name(name: &str) -> bool {
+    name.len() <= MAX_NAME_LEN
+        && !name.to_ascii_lowercase().ends_with(".git")
+        && name.split('/').count() <= MAX_NAME_DEPTH
+        && name.split('/').all(|component| {
+            !matches!(component, "" | "." | "..")
+                && !component.starts_with('-')
+                && component.chars().all(is_name_char)
+        })
 }
 
 /// A validated `GIT_PROTOCOL` value to pass to the child, if the client's value is acceptable
@@ -295,14 +385,16 @@ fn normalize_name(argument: &str) -> Result<String, PolicyError> {
     let valid = |component: &&str| {
         !component.is_empty()
             && !component.starts_with(['.', '-'])
-            && component
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            && component.chars().all(is_name_char)
     };
     match components.iter().all(valid) {
         true => Ok(name.to_owned()),
         false => Err(PolicyError::Name),
     }
+}
+
+fn is_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')
 }
 
 /// A bare repository has a `HEAD` file and `objects` and `refs` directories, none of them symlinks
@@ -315,6 +407,19 @@ fn looks_like_repository(path: &Path) -> bool {
                 !kind.is_symlink() && kind.is_dir() == *want_dir
             })
         })
+}
+
+fn trusted_program(git_dir: &Path, program: &str) -> Result<(), PolicyError> {
+    let path = git_dir.join(program);
+    let resolved = fs::canonicalize(&path).map_err(|error| config(format!("{}: {error}", path.display())))?;
+    if resolved.parent() != Some(git_dir) {
+        return Err(config(format!("{} resolves outside the git directory", path.display())));
+    }
+    let meta = fs::metadata(&resolved).map_err(|error| config(format!("{}: {error}", resolved.display())))?;
+    if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+        return Err(config(format!("{} is not an executable file", resolved.display())));
+    }
+    check_owner_and_mode(&resolved, &meta)
 }
 
 fn trusted_dir(path: &Path, what: &str) -> Result<PathBuf, PolicyError> {
@@ -393,7 +498,41 @@ mod tests {
     }
 
     fn authorize(fixture: &Fixture, command: &str, access: GitAccess) -> Result<GitCommand, PolicyError> {
-        fixture.policy.authorize(command.as_bytes(), Some(access))
+        fixture.policy.authorize(command.as_bytes(), &granted(access))
+    }
+
+    fn granted(access: GitAccess) -> KeyOptions {
+        KeyOptions { git_access: Some(access), git_scope: None }
+    }
+
+    fn scoped(options: &str) -> KeyOptions {
+        const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMPdEXeWrpzl1Lgk7akX7+7x4B1eoyV5tyD6674DIh3R";
+        let key = proto::auth::AuthorizedKey::from_str(&format!("{options} {KEY}"), crate::DEFAULT_PROVIDER);
+        key.unwrap().options
+    }
+
+    /// `a.git` is public as `alice/site` and `a`, `team/b.git` as `Alice/.Tools`
+    const PUBLIC: &str = r#"
+        "alice/site" = "a.git"
+        "a" = "a.git"
+        "Alice/.Tools" = "team/b.git"
+        "alice/gone" = "gone.git"
+        "alice/link" = "link.git"
+    "#;
+
+    fn publish(f: &Fixture, text: &str) -> PathBuf {
+        let file = f.root.parent().unwrap().join("repositories.toml");
+        fs::write(&file, text).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        file
+    }
+
+    fn public_fixture() -> Fixture {
+        let mut f = fixture();
+        symlink("git", f.policy.git_dir().join("git-upload-archive")).unwrap();
+        symlink(f.root.join("a.git"), f.root.join("link.git")).unwrap();
+        f.policy = f.policy.clone().with_repositories(&publish(&f, PUBLIC)).unwrap();
+        f
     }
 
     #[test]
@@ -463,7 +602,7 @@ mod tests {
         ] {
             assert!(authorize(&f, command, GitAccess::Write).is_err(), "{command:?}");
         }
-        assert!(f.policy.authorize(b"git-upload-pack '\xff.git'", Some(GitAccess::Read)).is_err());
+        assert!(f.policy.authorize(b"git-upload-pack '\xff.git'", &granted(GitAccess::Read)).is_err());
         let long = format!("git-upload-pack '{}'", "a".repeat(5000));
         assert!(authorize(&f, &long, GitAccess::Read).is_err());
     }
@@ -548,7 +687,127 @@ mod tests {
         let f = fixture();
         assert_eq!(authorize(&f, "git-receive-pack 'a.git'", GitAccess::Read), Err(PolicyError::Denied));
         assert!(authorize(&f, "git-upload-pack 'a.git'", GitAccess::Write).is_ok());
-        assert_eq!(f.policy.authorize(b"git-upload-pack 'a.git'", None), Err(PolicyError::Denied));
+        assert_eq!(f.policy.authorize(b"git-upload-pack 'a.git'", &KeyOptions::default()), Err(PolicyError::Denied));
+    }
+
+    #[test]
+    fn public_names_reach_their_directory_in_every_accepted_spelling() {
+        let f = public_fixture();
+        let key = scoped(r#"git-write="*""#);
+        for (argument, directory) in [
+            ("/alice/site.git", "a.git"),
+            ("/alice/site", "a.git"),
+            ("alice/site.git", "a.git"),
+            ("/Alice/SITE.GIT", "a.git"),
+            ("a.git", "a.git"),
+            ("/alice/.tools", "team/b.git"),
+        ] {
+            for service in ["git-upload-pack", "git-receive-pack", "git-upload-archive"] {
+                let command = format!("{service} '{argument}'");
+                let parsed = f.policy.authorize(command.as_bytes(), &key).unwrap();
+                assert_eq!(parsed.args.last().unwrap(), f.root.join(directory).as_os_str(), "{command}");
+                assert_eq!(parsed.program, f.policy.git_dir().join(service));
+            }
+        }
+    }
+
+    #[test]
+    fn names_outside_the_repositories_file_are_not_found() {
+        let f = public_fixture();
+        let key = scoped(r#"git-write="*""#);
+        for argument in [
+            "team/b.git", "/team/b", "link.git", "alice/gone", "alice/link", "alice/site/", "alice/site.git/",
+            "alice//site", "//alice/site", "alice/site.git.git", "alice/../a.git", "../a.git", "./a", "alice",
+            "alice/site.git/objects", "", "/", "~/a.git", ".git",
+        ] {
+            for service in ["git-upload-pack", "git-receive-pack", "git-upload-archive"] {
+                let command = format!("{service} '{argument}'");
+                assert_eq!(f.policy.authorize(command.as_bytes(), &key), Err(PolicyError::NotFound), "{command}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_scope_limits_a_key_to_its_repositories() {
+        let f = public_fixture();
+        let run = |service: &str, name: &str, options: &str| {
+            f.policy.authorize(format!("{service} '{name}'").as_bytes(), &scoped(options)).map(|_| ())
+        };
+        let mixed = r#"git-read="a.git",git-write="team/b.git""#;
+        assert_eq!(run("git-upload-pack", "alice/site", mixed), Ok(()));
+        assert_eq!(run("git-upload-archive", "a", mixed), Ok(()));
+        assert_eq!(run("git-receive-pack", "alice/site", mixed), Err(PolicyError::Denied));
+        assert_eq!(run("git-receive-pack", "alice/.tools", mixed), Ok(()));
+        assert_eq!(run("git-upload-pack", "alice/.tools", mixed), Ok(()));
+        for name in ["alice/site", "ALICE/Site.git", "a", "/a.git"] {
+            for service in ["git-upload-pack", "git-receive-pack", "git-upload-archive"] {
+                assert_eq!(run(service, name, r#"git-write="team/b.git""#), Err(PolicyError::Denied), "{service} {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_without_a_scope_is_never_treated_as_unlimited() {
+        let f = public_fixture();
+        for key in [KeyOptions::default(), granted(GitAccess::Read), granted(GitAccess::Write)] {
+            assert_eq!(f.policy.authorize(b"git-upload-pack 'a'", &key), Err(PolicyError::Denied));
+        }
+        let open = fixture();
+        let limited = scoped(r#"git-write="*""#);
+        assert_eq!(open.policy.authorize(b"git-upload-pack 'a.git'", &limited), Err(PolicyError::Denied));
+    }
+
+    #[test]
+    fn a_changed_repositories_file_applies_to_the_next_command() {
+        let f = public_fixture();
+        let key = scoped(r#"git-read="*""#);
+        let fetch = |name: &str| f.policy.authorize(format!("git-upload-pack '{name}'").as_bytes(), &key).map(|_| ());
+        let file = publish(&f, r#""alice/renamed" = "a.git""#);
+        assert_eq!(fetch("alice/renamed"), Ok(()));
+        assert_eq!(fetch("alice/site"), Err(PolicyError::NotFound));
+        publish(&f, "\"alice/renamed\" = ");
+        assert!(matches!(fetch("alice/renamed"), Err(PolicyError::Config(_))));
+        fs::remove_file(&file).unwrap();
+        assert!(matches!(fetch("alice/renamed"), Err(PolicyError::Config(_))));
+    }
+
+    #[test]
+    fn unsafe_or_malformed_repositories_files_are_rejected() {
+        let f = public_fixture();
+        let load = |file: &Path| f.policy.clone().with_repositories(file).and_then(|policy| policy.check_repositories());
+        assert_eq!(load(&publish(&f, "")), Ok(()));
+        for text in [
+            "garbage",
+            r#""alice/site" = 1"#,
+            r#""alice/site" = ["a.git"]"#,
+            "[alice]\nsite = \"a.git\"",
+            "\"a\" = \"a.git\"\n\"a\" = \"b.git\"",
+            "\"a\" = \"a.git\"\n\"A\" = \"b.git\"",
+            r#""alice/site.git" = "a.git""#,
+            r#""/alice/site" = "a.git""#,
+            r#""alice/../site" = "a.git""#,
+            r#""alice/si te" = "a.git""#,
+            r#""" = "a.git""#,
+            r#""a" = "/a.git""#,
+            r#""a" = "../a.git""#,
+            r#""a" = "*""#,
+            r#""a" = """#,
+        ] {
+            assert!(matches!(load(&publish(&f, text)), Err(PolicyError::Config(_))), "accepted {text}");
+        }
+
+        let file = publish(&f, PUBLIC);
+        let link = file.with_file_name("link.toml");
+        symlink(&file, &link).unwrap();
+        assert!(load(&link).is_err());
+        assert!(load(Path::new("repositories.toml")).is_err());
+        assert!(load(&file.with_file_name("missing.toml")).is_err());
+        assert!(load(&f.root).is_err());
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o620)).unwrap();
+        assert!(load(&file).is_err());
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::remove_file(f.policy.git_dir().join("git-upload-archive")).unwrap();
+        assert!(load(&file).is_err());
     }
 
     #[test]
