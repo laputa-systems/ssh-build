@@ -974,7 +974,7 @@ fn output_held_for_a_full_pipe_is_written_after_the_server_hangs_up() {
         }
         link.exit_status(channel, 0);
         link.eof(channel);
-        link.hangup();
+        link.hangup_after_delivery();
     });
     let (stdout_file, fifo, _directory) = silent_stdin();
     let mut reader = std::fs::File::open(&fifo).expect("reader");
