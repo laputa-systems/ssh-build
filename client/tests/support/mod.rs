@@ -443,6 +443,14 @@ impl Link {
         while self.try_recv().is_ok() {}
     }
 
+    /// Ends the server's side and reads until the client leaves. Unlike
+    /// `hangup`, a late client frame cannot provoke a reset that discards
+    /// what the client has yet to read.
+    pub fn hangup_after_delivery(&mut self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Write);
+        self.linger();
+    }
+
     pub fn hangup(&mut self) {
         let _ = self.stream.shutdown(std::net::Shutdown::Both);
     }
