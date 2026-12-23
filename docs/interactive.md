@@ -7,7 +7,8 @@ way it consumes `llvm-prebuilt-musl`: a pinned URL and SHA-256 per
 architecture in a package definition.
 
 Status: phases 1 to 5 are implemented and exercised by `test/e2e-interactive.sh`.
-Login mode has not run on Asterinas (SSHB-4). Laputa has not adopted the archive (SSHB-7).
+Login mode runs on Asterinas except for window changes, which need a newer kernel pin in Laputa
+(SSHB-4). Laputa has not adopted the archive (SSHB-7).
 
 ## Starting point
 
@@ -111,7 +112,27 @@ Implemented behavior:
 ### 3. Login-mode server (SSHB-4)
 
 Status: implemented in `vendor/oxish` (`--mode login`); see `README.md` for the configuration and
-`SECURITY.md` for the privilege model and what is not verified. Not yet run on Asterinas.
+`SECURITY.md` for the privilege model and what is not verified.
+
+Laputa's `ssh-login` guest case (`guest/asterinas/ssh-login`) ran the oxish 0.2.0 server and client from
+`release-14ef69a` over loopback TCP on 2026-12-23. "Pinned" is Laputa's Asterinas pin `2c23992d3`; "fixed" is that
+kernel with only the two fork fixes below.
+
+| Property | Linux | Asterinas, pinned | Asterinas, fixed |
+| --- | --- | --- | --- |
+| Accounts file that others can write, or that names root, refused at start | pass | pass | pass |
+| Unknown key and `root` login refused | pass | pass | pass |
+| `exec` has the account's exact uid, gid and supplementary groups; root not regained | pass | pass | pass |
+| `exec` exit status and fatal signal reach the client | pass | pass | pass |
+| PTY allocated as controlling terminal with the client's window size | pass | pass | pass |
+| Window change reaches the session | pass | **fail** | pass |
+| Interactive shell's exit status reaches the client | pass | not reached | pass |
+
+The window change fails because the pinned kernel's `TIOCSWINSZ` sends no `SIGWINCH`, so the client never
+learns of the resize (fixed in the fork by `7fcd207a1`). With only that fix every check passes, but the guest
+sometimes hangs afterwards: a process whose last thread to exit is not its leader deadlocks while its
+children are reparented (fixed by `20f901216`). Neither is an OxiSH defect.
+SSHB-4 closes when Laputa pins a kernel with both and the case passes there.
 
 Restore upstream's PTY, shell and window-change handling as login mode, add
 `exec` for login accounts, and keep Git mode unchanged:
