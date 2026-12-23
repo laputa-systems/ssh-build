@@ -8,7 +8,8 @@ architecture in a package definition.
 
 Status: phases 1 to 5 are implemented and exercised by `test/e2e-interactive.sh`.
 Login mode runs on Asterinas except for window changes, which need a newer kernel pin in Laputa
-(SSHB-4). Laputa has not adopted the archive (SSHB-7).
+(SSHB-4). Laputa ships the archive in place of Dropbear and the OpenSSH client; this repository still
+releases the OpenSSH client archive (SSHB-10).
 
 ## Starting point
 
@@ -33,7 +34,7 @@ One archive per target, `oxish-<version>-<triple>.tar.xz`, with:
 - `oxish-keygen` — host and user Ed25519 keys (replaces `dropbearkey` and
   `ssh-keygen -t ed25519` for these products).
 
-The OpenSSH archive keeps shipping until phase 6.
+The OpenSSH archive keeps shipping until SSHB-10 retires it.
 
 ## Phases
 
@@ -181,7 +182,12 @@ Package the client, server, session helper and keygen in the `oxish` archive
 for all three targets, with manifests and `SHA256SUMS`, and qualify
 the client on macOS arm64 natively.
 
-### 6. Laputa consumes ssh-build; Dropbear removed (SSHB-7)
+### 6. Laputa consumes ssh-build; Dropbear removed
+
+Done in Laputa: `2ee447bd` replaced Dropbear with the `oxish` server package, and `52b5f572` installed the
+OxiSH client as `/usr/bin/ssh` and moved both to `release-14ef69a2`. The server drills passed on 2026-11-14
+with `release-ba4e5e2`; no full drill run is recorded for `release-14ef69a2`. XSH vendors `client/` since
+`ababa03f7`. Retiring the OpenSSH client archive is left (SSHB-10). The plan was:
 
 In Laputa: an `oxish` package pinned to the release archive (as
 `llvm-toolchain` pins `llvm-prebuilt-musl`); an xinit service for

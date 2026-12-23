@@ -1,5 +1,5 @@
 Prefix: SSHB
-Next: 10
+Next: 11
 
 ### SSHB-4 · P1 · Login-mode OxiSH server with privilege-separated sessions
 
@@ -10,16 +10,6 @@ Next: 10
 - **Fix with:** none
 - **Effort:** L
 - **Design:** [phase 3](docs/interactive.md#3-login-mode-server-sshb-4)
-
-### SSHB-7 · P2 · Laputa consumes the oxish archive and removes Dropbear
-
-- **Area:** Laputa integration
-- **Where:** Laputa
-- **Problem:** Laputa needs to consume the oxish archive and replace Dropbear.
-- **Recommendation:** Migrate Laputa as described in the design. Depends on SSHB-4.
-- **Fix with:** none
-- **Effort:** L
-- **Design:** [phase 6](docs/interactive.md#6-laputa-consumes-ssh-build-dropbear-removed-sshb-7)
 
 ### SSHB-8 · P4 · Graviola-backed OpenSSH interop peer (parked)
 
@@ -38,3 +28,13 @@ Next: 10
 - **Recommendation:** Wait for a consumer that has no agent. Then add bcrypt-pbkdf and AES-256-CTR to the owned Graviola fork, not to this crate, and prompt on `/dev/tty` only when `BatchMode` is not set.
 - **Fix with:** none
 - **Effort:** M
+
+### SSHB-10 · P3 · Retire the OpenSSH client archive
+
+- **Area:** release
+- **Where:** `Dockerfile`, `Makefile`, `sources.lock.json`, `patches/openssh`
+- **Problem:** ssh-build still builds and releases the OpenSSH 10.6p1 client archive. Three things keep it: Stuff (`fleet/policy/tools-lock.toml` `[tools.ssh]`, `fleet/policy/owned-tools.toml` and its published image) and usr (`tools/sync/sync_archive_tools.xsh`) install it; the oxish archive has no `ssh-agent` or `ssh-add`; and no record shows the OxiSH client qualified for daily use on macOS and Linux.
+- **Recommendation:** Decide whether an owned agent replaces `ssh-agent` and `ssh-add` or the platform's agent is enough. Record a daily-use qualification of the OxiSH client on macOS and Linux, move Stuff and usr to the oxish archive, then remove the OpenSSH build, its sources lock entry and its patches.
+- **Fix with:** none
+- **Effort:** L
+- **Design:** [phase 6](docs/interactive.md#6-laputa-consumes-ssh-build-dropbear-removed)
