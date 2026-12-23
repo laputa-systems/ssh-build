@@ -80,7 +80,7 @@ refused. The manifest lists the `executables`, and `make verify` checks they mat
 ```sh
 cargo test --locked --manifest-path client/Cargo.toml --test keygen   # oxish-keygen vs OpenSSH's ssh-keygen
 cargo test --locked --manifest-path client/Cargo.toml --lib --test protocol --test hostile   # offline client suites; make test runs all of them
-client/fixture/ssh-fixture.sh exec cargo test --locked --manifest-path client/Cargo.toml   # client suite against OpenSSH sshd in Docker, incl. SFTP (--test sftp)
+client/fixture/ssh-fixture.sh exec cargo test --locked --manifest-path client/Cargo.toml   # client suite against OpenSSH sshd in Docker, incl. SFTP (--test sftp) and git with the client installed as ssh (--test git)
 SSH_BIN_DIR=... OXISH_BIN_DIR=... sh test/oxish-keygen.sh             # the same on the unpacked archives
 sh scripts/check-crypto-graph.sh [--selftest]      # Graviola is the only provider (server and client: graph and Cargo.lock)
 sh scripts/vendor-oxish.sh verify                  # vendor/oxish == pinned upstream + patches/oxish
@@ -111,9 +111,10 @@ docker run --rm -v /tmp/rt:/rt:ro alpine:3.24 sh -c 'mkdir /opt/rt && cp -r /rt/
     && chmod -R go-w /opt/rt && OXISH_TEST_SESSION_BIN=/opt/rt/oxish-session PATH=/opt/rt/bin:/usr/bin:/bin /opt/rt/oxish-tests login_'
 ```
 
-`test/e2e-git.sh` uses only the client under test, the server under test and the pinned git-build
-binaries (`scripts/fetch-git-build.sh`, read-only, checksum-verified). It never falls back to the
-system `ssh` or `git`. `test/linux-e2e.Dockerfile` runs it on Linux bytes inside a BuildKit step,
+`test/e2e-git.sh` runs git over the built OpenSSH client and over `oxish` installed as `ssh`. It uses
+only those clients, the server under test and the pinned git-build binaries
+(`scripts/fetch-git-build.sh`, read-only, checksum-verified). It never falls back to the system
+`ssh` or `git`. `test/linux-e2e.Dockerfile` runs it on Linux bytes inside a BuildKit step,
 because `docker run` hangs on the macOS development machine; its header shows the build arguments.
 
 The keygen test runs the `ssh-keygen` in `SSH_BIN_DIR` when set (the repository's OpenSSH build)

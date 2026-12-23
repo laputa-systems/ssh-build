@@ -108,6 +108,24 @@ fn an_encrypted_identity_signs_through_the_agent() {
 }
 
 #[test]
+fn an_encrypted_key_file_signs_through_the_agent_that_holds_it() {
+    let key = PathBuf::from(variable("XINFRA_FIXTURE_AGENT_KEY"));
+    let agent = start_agent_holding(&key, &variable("XINFRA_FIXTURE_AGENT_PASSPHRASE"));
+    let search = |agent: Option<PathBuf>| Identity::Search {
+        files: vec![key.clone()],
+        agent,
+        files_only: true,
+    };
+    let mut connection = Connection::connect(&config_with(search(Some(agent.socket.clone())))).expect("connects");
+    connection.authenticate().expect("the agent signs for the encrypted file");
+    let mut connection = Connection::connect(&config_with(search(None))).expect("connects");
+    match connection.authenticate() {
+        Err(Error::KeyFile { detail }) => assert!(detail.contains("add it to an ssh-agent"), "{detail}"),
+        other => panic!("expected an unusable key, got {other:?}"),
+    }
+}
+
+#[test]
 fn an_identity_the_agent_does_not_hold_is_refused() {
     let key = PathBuf::from(variable("XINFRA_FIXTURE_AGENT_KEY"));
     let agent = start_agent_holding(&key, &variable("XINFRA_FIXTURE_AGENT_PASSPHRASE"));

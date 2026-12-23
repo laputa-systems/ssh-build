@@ -963,8 +963,11 @@ fn connect_stream(
 }
 
 fn connect_addresses(host: &str, port: u16, idle: Duration) -> Result<TcpStream, Error> {
+    let addresses = (host, port).to_socket_addrs().map_err(|error| Error::NotSubmitted {
+        detail: format!("Could not resolve hostname {host}: {error}"),
+    })?;
     let mut last_error = None;
-    for address in (host, port).to_socket_addrs()? {
+    for address in addresses {
         match TcpStream::connect_timeout(&address, idle) {
             Ok(stream) => return Ok(stream),
             Err(error) => last_error = Some(error),

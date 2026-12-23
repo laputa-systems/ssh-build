@@ -12,7 +12,7 @@ use crate::channel::{Channel, LOCAL_MAX_PACKET, LOCAL_WINDOW, validate_environme
 use crate::client::Connection;
 use crate::error::{Certainty, Error, RemoteStop};
 use crate::exec::{ExecResult, ExecStatus};
-use crate::session::{PtyRequest, SessionEvents, SessionRequest};
+use crate::session::{SessionEvents, SessionRequest};
 use crate::wire::{Interrupt, Packet, SshReader, plain_text};
 
 const OUTPUT_HIGH_WATER: usize = 256 * 1024;
@@ -578,6 +578,7 @@ pub(crate) fn exec_stream(
         command: Some(command.to_owned()),
         pty: None,
         env: options.env.clone(),
+        offered_env: Vec::new(),
         timeout: options.timeout,
         interrupt: options.interrupt.clone(),
         keepalive: None,
@@ -595,20 +596,12 @@ pub(crate) fn session(
 ) -> Result<ExecResult, Error> {
     connection.require_usable()?;
     validate_environment(&request.env)?;
+    validate_environment(&request.offered_env)?;
     connection
         .transport()
         .begin_operation(request.timeout, request.interrupt.clone());
     connection.transport().set_keepalive(request.keepalive);
-    let result = run(
-        connection,
-        request.command.as_deref(),
-        request.pty.as_ref(),
-        &request.env,
-        stdin,
-        stdout,
-        stderr,
-        events,
-    );
+    let result = run(connection, request, stdin, stdout, stderr, events);
     connection.transport().end_operation();
     result.map_err(|error| {
         let error = if connection.transport().certainty() == Certainty::Submitted {
@@ -758,25 +751,25 @@ pub(crate) fn exec_stream_to_writers<O: Write + Send + 'static, E: Write + Send 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run(
     connection: &mut Connection,
-    command: Option<&str>,
-    pty: Option<&PtyRequest>,
-    env: &[(String, String)],
+    request: &SessionRequest,
     stdin: Option<&mut dyn InputSource>,
     stdout: &mut dyn OutputSink,
     stderr: &mut dyn OutputSink,
     mut events: Option<&mut dyn SessionEvents>,
 ) -> Result<ExecResult, Error> {
     let mut channel = Channel::open(connection)?;
-    for (name, value) in env {
+    for (name, value) in &request.env {
         channel.set_environment(connection, name, value)?;
     }
-    if let Some(pty) = pty {
+    for (name, value) in &request.offered_env {
+        channel.offer_environment(connection, name, value)?;
+    }
+    if let Some(pty) = &request.pty {
         channel.request_pty(connection, pty)?;
     }
-    match command {
+    match &request.command {
         Some(command) => channel.exec(connection, command.as_bytes())?,
         None => channel.shell(connection)?,
     }

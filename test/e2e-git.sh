@@ -5,7 +5,7 @@
 set -eu
 
 : "${SSH_BIN_DIR:?set SSH_BIN_DIR to the directory with the built ssh and ssh-keygen}"
-: "${OXISH_BIN_DIR:?set OXISH_BIN_DIR to the directory with oxish-server and oxish-session}"
+: "${OXISH_BIN_DIR:?set OXISH_BIN_DIR to the directory with oxish, oxish-server and oxish-session}"
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 abs() { (CDPATH= cd -- "$1" && pwd -P); }
@@ -16,7 +16,7 @@ if [ -n "${GIT_BUILD_DIR:-}" ]; then
 else
     git_dir=$(sh "$root/scripts/fetch-git-build.sh")
 fi
-for bin in "$ssh_dir/ssh" "$ssh_dir/ssh-keygen" "$oxish_dir/oxish-server" "$oxish_dir/oxish-session" \
+for bin in "$ssh_dir/ssh" "$ssh_dir/ssh-keygen" "$oxish_dir/oxish-server" "$oxish_dir/oxish-session" "$oxish_dir/oxish" \
     "$git_dir/git" "$git_dir/git-upload-pack" "$git_dir/git-receive-pack"; do
     [ -x "$bin" ] || { echo "FAIL: $bin is missing" >&2; exit 1; }
 done
@@ -154,6 +154,41 @@ g ro -C "$work/clients/v2" fetch -q origin
 [ "$(g ro -C "$work/clients/v2" rev-parse origin/main)" = "$(g rw -C "$seed" rev-parse main)" ] || fail "fetch did not bring the new commit"
 g ro -C "$work/clients/v2" rev-parse origin/feature >/dev/null
 ok "fetch sees pushed commits and branches"
+
+oxish_home=$work/oxish-home
+mkdir -p "$oxish_home/bin" "$oxish_home/.ssh"
+ln -s "$oxish_dir/oxish" "$oxish_home/bin/ssh"
+cp "$work/known_hosts" "$oxish_home/.ssh/known_hosts"
+"$ssh_dir/ssh-keygen" -q -H -f "$oxish_home/.ssh/known_hosts" > "$work/hash.err" 2>&1 || { cat "$work/hash.err" >&2; fail "known_hosts could not be hashed"; }
+grep -q '^|1|' "$oxish_home/.ssh/known_hosts" || fail "known_hosts is not hashed"
+{
+    printf 'Host 127.0.0.1\n  IdentityFile %s\n' "$work/keys/rw"
+    printf 'Host e2e\n  HostName 127.0.0.1\n  Port %s\n  User git\n  IdentityFile %s\n' "$port" "$work/keys/rw"
+} > "$oxish_home/.ssh/config"
+# git puts its exec path, which is /usr/bin in this build, before PATH; that would find a system ssh.
+og() {
+    env -i HOME="$oxish_home" GIT_EXEC_PATH="$git_dir" PATH="$oxish_home/bin:$git_dir:/usr/bin:/bin" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+        GIT_TERMINAL_PROMPT=0 GIT_TRACE_PACKET="$work/trace-oxish.txt" "$git_dir/git" -c protocol.version=2 "$@"
+}
+for form in scp uri; do
+    case $form in
+        scp) remote=e2e:a.git ;;
+        uri) remote=$(url a.git) ;;
+    esac
+    rm -f "$work/trace-oxish.txt"
+    og ls-remote "$remote" > "$work/lsremote-oxish.txt"
+    grep -q '< version 2' "$work/trace-oxish.txt" || fail "oxish as ssh ($form): protocol v2 was not negotiated"
+    grep -q 'refs/heads/feature' "$work/lsremote-oxish.txt" || fail "oxish as ssh ($form): ls-remote is incomplete"
+    og clone -q "$remote" "$work/clients/oxish-$form"
+    cmp "$seed/random.bin" "$work/clients/oxish-$form/random.bin" || fail "oxish as ssh ($form): large file differs"
+    og -C "$work/clients/oxish-$form" push -q origin "HEAD:refs/heads/oxish-$form"
+    [ "$(lg -C "$work/repos/a.git" rev-parse "oxish-$form")" = "$(og -C "$work/clients/oxish-$form" rev-parse HEAD)" ] \
+        || fail "oxish as ssh ($form): the push did not arrive"
+done
+ok "oxish installed as ssh: ls-remote, clone and push over both URL forms with protocol v2 and a hashed known_hosts"
+cp "$work/known_hosts.decoy" "$oxish_home/.ssh/known_hosts"
+must_fail "changed host key by oxish as ssh" og ls-remote e2e:a.git
+grep -q 'host key mismatch' "$work/last.err" || fail "oxish did not name the host key as the reason"
 
 must_fail "push with a fetch-only key" g ro -C "$work/clients/v2" push "$(url a.git)" main:ro-attempt
 grep -q 'access denied' "$work/last.err" || fail "denied push did not say why"

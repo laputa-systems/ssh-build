@@ -27,10 +27,32 @@ Without libcrypto OpenSSH offers only `aes128-ctr`, `aes192-ctr`, `aes256-ctr` a
 or ECDSA, so hosts that insist on those will not negotiate with this client. `sftp` and `scp` run
 the `ssh` found on `PATH`.
 
+## OxiSH client
+
+`oxish` opens a shell or runs a command: `oxish [-p PORT] [user@]host [command ...]`. It accepts what
+git and usr's fleet tools pass to `ssh`, so a link or copy named `ssh` on `PATH` serves them with no
+`GIT_SSH_COMMAND`; git then also negotiates protocol v2. It is not a general OpenSSH replacement: an
+option or setting it cannot honor is an error, never ignored. `oxish --help` lists the options.
+
+- **Host keys.** Without `--host-key` or `--known-hosts PATH` the server's Ed25519 key must be listed in
+  `~/.ssh/known_hosts`, by plain or hashed name. An unknown, changed or `@revoked` key ends the
+  connection before authentication. The client never writes the file; for an unknown host it prints
+  the line to add once you have checked the fingerprint. A host on a port other than 22 needs its
+  `[host]:port` name.
+- **Identities.** `-i KEY` offers only that key. Otherwise the client offers the `IdentityFile` keys of
+  the configuration, or `~/.ssh/id_ed25519` when it names none, and then the Ed25519 identities of the
+  ssh-agent at `SSH_AUTH_SOCK` unless `IdentitiesOnly` is `yes`. Encrypted key files cannot be
+  decrypted; one works when the agent holds it.
+- **Settings.** `-o` and `~/.ssh/config` (or `-F FILE`; `-F none` reads none) take `BatchMode`,
+  `ConnectTimeout`, `HostName`, `IdentitiesOnly`, `IdentityFile`, `Port`, `PreferredAuthentications` (which
+  must allow `publickey`), `SendEnv` (plain names), `StrictHostKeyChecking` (`yes` or `ask`, which both
+  refuse) and `User`. The file may also use `Host` and `Include` without wildcards. Any other keyword
+  is an error when it applies to the host, and `Match` always is; `/etc/ssh/ssh_config` is not read.
+
 ## File transfer
 
-`oxish-sftp` and `oxish-scp` are SFTP version 3 clients that need no OpenSSH. They share the
-identity and trust flags of `oxish`, with no trust on first use: `-i KEY` (an unencrypted Ed25519
+`oxish-sftp` and `oxish-scp` are SFTP version 3 clients that need no OpenSSH. They take the
+identity and trust flags of `oxish` but read no configuration, with no trust on first use: `-i KEY` (an unencrypted Ed25519
 key; default `~/.ssh/id_ed25519`) or `--agent SOCKET --agent-identity SHA256:...`, and exactly one
 of `--host-key SHA256:...` or `--known-hosts PATH`. The port is `-P`. A host-key mismatch ends the
 attempt before authentication, so no credential or data is sent. The server must offer the `sftp`

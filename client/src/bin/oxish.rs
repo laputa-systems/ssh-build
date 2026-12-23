@@ -1,13 +1,15 @@
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::io::Write;
 use std::time::{Duration, Instant};
 
-use oxish_client::cli::{Connect, ConnectArgs, split_target, value};
+use oxish_client::cli::{Connect, ConnectArgs, Trust, default_user, split_target, value};
+use oxish_client::ssh_config::Settings;
 use oxish_client::terminal::{EscapeInput, RawMode, discard_input, pty_request, terminal_size};
 use oxish_client::{
     ClientConfig, Connection, Error, ExecStatus, FileSink, InputSource, Interrupt, Keepalive,
@@ -16,11 +18,24 @@ use oxish_client::{
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::termios::isatty;
 
-const USAGE: &str = "usage: oxish [-p PORT] [-i KEY | --agent SOCKET --agent-identity SHA256:...]
-             (--host-key SHA256:... | --known-hosts PATH) [-t | -T] user@host [command ...]
-       oxish [-p PORT] [-i KEY | --agent SOCKET --agent-identity SHA256:...]
-             (--host-key SHA256:... | --known-hosts PATH) --attach NAME
-             [--keepalive-interval SECONDS] [--keepalive-timeout SECONDS] user@host";
+const USAGE: &str = "usage: oxish [-q] [-t | -T] [-p PORT] [-o SETTING]... [-F FILE | -F none]
+             [-i KEY | --agent SOCKET --agent-identity SHA256:...]
+             [--host-key SHA256:... | --known-hosts PATH] [--] [user@]host [command ...]
+       oxish [connection options as above] --attach NAME
+             [--keepalive-interval SECONDS] [--keepalive-timeout SECONDS] [user@]host
+       oxish -G [connection options as above] [user@]host
+
+  -t, -T        ask for, or never use, a pseudo-terminal; -tt fails without a local terminal
+  -o SETTING    one ssh_config setting, such as ConnectTimeout=8: BatchMode, ConnectTimeout, HostName,
+                IdentitiesOnly, IdentityFile, Port, PreferredAuthentications, SendEnv,
+                StrictHostKeyChecking (yes or ask) and User; anything else is refused
+  -F FILE       read settings from FILE instead of ~/.ssh/config; none reads no file
+  -G            print the resolved user, host and port, and do not connect
+  -q            print errors only
+
+Installed as ssh, it serves git and other callers of ssh. Without a trust option the server's key
+must be in ~/.ssh/known_hosts; an unknown or changed key is always refused. Without -i or --agent it
+offers the configured IdentityFile keys or ~/.ssh/id_ed25519, then the ssh-agent at SSH_AUTH_SOCK.";
 
 const EXIT_FAILURE: u8 = 255;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -159,11 +174,22 @@ impl SessionEvents for Terminal {
 enum Pty {
     Auto,
     Force,
+    Require,
     Never,
+}
+
+enum ConfigFile {
+    User,
+    Named(PathBuf),
+    None,
 }
 
 struct Options {
     connect: Connect,
+    connect_timeout: Option<Duration>,
+    send_env: Vec<String>,
+    print_config: bool,
+    quiet: bool,
     pty: Pty,
     attach: Option<String>,
     keepalive: Keepalive,
@@ -195,8 +221,11 @@ fn seconds(args: &mut impl Iterator<Item = String>, option: &str) -> Result<Dura
     }
 }
 
-fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
+fn parse(mut args: impl Iterator<Item = String>, mut config_file: ConfigFile) -> Result<Options, String> {
     let mut connect = ConnectArgs::new("-p");
+    let mut settings = Settings::default();
+    let mut print_config = false;
+    let mut quiet = false;
     let mut pty = Pty::Auto;
     let mut attach = None;
     let mut interval = None;
@@ -209,7 +238,18 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
                 break;
             }
             "-t" => pty = Pty::Force,
+            "-tt" => pty = Pty::Require,
             "-T" => pty = Pty::Never,
+            "-G" => print_config = true,
+            "-q" => quiet = true,
+            "-o" => {
+                let setting = value(&mut args, "-o")?;
+                settings.apply(&setting).map_err(|reason| format!("-o {setting}: {reason}"))?;
+            }
+            "-F" => {
+                let path = value(&mut args, "-F")?;
+                config_file = if path == "none" { ConfigFile::None } else { ConfigFile::Named(PathBuf::from(path)) };
+            }
             "--attach" => {
                 let name = value(&mut args, "--attach")?;
                 attach_name(&name)?;
@@ -228,9 +268,19 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             }
         }
     }
-    let target = target.ok_or_else(|| "missing user@host".to_owned())?;
+    let target = target.ok_or_else(|| "missing [user@]host".to_owned())?;
     let (user, host) = split_target(&target)?;
-    let connect = connect.finish()?;
+    match config_file {
+        ConfigFile::User => settings.read_user_file(&host)?,
+        ConfigFile::Named(path) => settings.read_file(&path, &host)?,
+        ConfigFile::None => {}
+    }
+    let connect = connect.finish_with(&settings)?;
+    let user = user
+        .or(settings.user)
+        .or_else(default_user)
+        .ok_or("no user: name one as user@host, or set User or USER")?;
+    let host = settings.host_name.unwrap_or(host);
     let command: Vec<String> = args.collect();
     if attach.is_some() {
         if !command.is_empty() {
@@ -251,6 +301,10 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     }
     Ok(Options {
         connect,
+        connect_timeout: settings.connect_timeout,
+        send_env: settings.send_env,
+        print_config,
+        quiet,
         pty,
         attach,
         keepalive,
@@ -297,9 +351,28 @@ fn duplicate(fd: BorrowedFd<'_>) -> Result<File, String> {
 }
 
 fn config(options: &Options, interrupt: Interrupt) -> Result<ClientConfig, Error> {
-    options
+    let mut config = options
         .connect
-        .config(&options.host, &options.user, CONNECT_TIMEOUT, Some(interrupt))
+        .config(&options.host, &options.user, CONNECT_TIMEOUT, Some(interrupt))?;
+    config.connect_deadline = options.connect_timeout;
+    Ok(config)
+}
+
+fn offered_environment(names: &[String]) -> Vec<(String, String)> {
+    names
+        .iter()
+        .filter_map(|name| Some((name.clone(), std::env::var(name).ok()?)))
+        .collect()
+}
+
+/// Callers such as usr's fleet sync quote the last line, so the advice comes before the error.
+fn explain_unknown_host(trust: &Trust, error: &Error) {
+    if let (Error::UnknownHostKey { entry, .. }, Trust::KnownHosts(path) | Trust::UserKnownHosts(path)) = (error, trust) {
+        eprintln!(
+            "oxish: once the server's owner confirms the fingerprint below, trust it by adding this line to {}:\n{entry}",
+            path.display()
+        );
+    }
 }
 
 fn fail(message: impl std::fmt::Display) -> u8 {
@@ -366,6 +439,7 @@ impl Plan {
             eprintln!("Connection to {} closed.", self.options.host);
             return EXIT_FAILURE;
         }
+        explain_unknown_host(&self.options.connect.trust, &error);
         fail(error)
     }
 
@@ -433,6 +507,7 @@ impl Plan {
             command: self.command.clone(),
             pty,
             env: Vec::new(),
+            offered_env: offered_environment(&self.options.send_env),
             timeout: None,
             interrupt: Some(Arc::clone(&self.interrupt)),
             keepalive: self.attach.then_some(self.options.keepalive),
@@ -538,7 +613,7 @@ fn pause(tty: &OwnedFd, delay: Duration) -> Pause {
 }
 
 fn run() -> u8 {
-    let options = match parse(std::env::args().skip(1)) {
+    let options = match parse(std::env::args().skip(1), ConfigFile::User) {
         Ok(options) => options,
         Err(message) => {
             if !message.is_empty() {
@@ -548,6 +623,10 @@ fn run() -> u8 {
             return EXIT_FAILURE;
         }
     };
+    if options.print_config {
+        println!("user {}\nhostname {}\nport {}", options.user, options.host, options.connect.port);
+        return 0;
+    }
     let stdin_is_terminal = isatty(std::io::stdin());
     let attach = options.attach.is_some();
     let interactive = if attach {
@@ -558,11 +637,14 @@ fn run() -> u8 {
     } else {
         match options.pty {
             Pty::Never => false,
+            Pty::Require if !stdin_is_terminal => return fail("-tt needs a terminal on stdin"),
             Pty::Force if !stdin_is_terminal => {
-                eprintln!("oxish: pseudo-terminal not allocated because stdin is not a terminal");
+                if !options.quiet {
+                    eprintln!("oxish: pseudo-terminal not allocated because stdin is not a terminal");
+                }
                 false
             }
-            Pty::Force => true,
+            Pty::Force | Pty::Require => true,
             Pty::Auto => stdin_is_terminal && options.command.is_empty(),
         }
     };
@@ -606,6 +688,10 @@ mod tests {
         text.split_whitespace().map(str::to_owned).collect::<Vec<_>>().into_iter()
     }
 
+    fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
+        super::parse(args, ConfigFile::None)
+    }
+
     #[test]
     fn exit_codes_follow_the_remote_outcome() {
         assert_eq!(exit_code(&ExecStatus::Exited(7)), 7);
@@ -630,9 +716,31 @@ mod tests {
     }
 
     #[test]
-    fn host_trust_is_required_and_exclusive() {
-        assert!(parse(arguments("-i key user@host")).is_err());
+    fn host_trust_defaults_to_the_users_known_hosts_and_its_flags_exclude_each_other() {
+        let options = parse(arguments("-i key user@host")).expect("parses");
+        assert!(matches!(options.connect.trust, Trust::UserKnownHosts(path) if path.ends_with(".ssh/known_hosts")));
         assert!(parse(arguments("-i key --host-key SHA256:x --known-hosts f user@host")).is_err());
+    }
+
+    #[test]
+    fn the_invocations_of_git_and_usr_parse() {
+        let git = parse(arguments("-o SendEnv=GIT_PROTOCOL -p 2222 git@host git-upload-pack 'a.git'")).expect("git");
+        assert_eq!((git.user.as_str(), git.host.as_str(), git.connect.port), ("git", "host", 2222));
+        assert_eq!(git.send_env, ["GIT_PROTOCOL"]);
+        let sync = parse(arguments("-o BatchMode=yes -o ConnectTimeout=8 -o User=me -- host script")).expect("usr");
+        assert_eq!((sync.user.as_str(), sync.host.as_str()), ("me", "host"));
+        assert_eq!(sync.connect_timeout, Some(Duration::from_secs(8)));
+        assert_eq!(sync.command, ["script"]);
+        assert!(parse(arguments("-G -o SendEnv=GIT_PROTOCOL host")).expect("probe").print_config);
+        let stream = parse(arguments("-q -tt me@host true")).expect("stream");
+        assert!(stream.quiet && stream.pty == Pty::Require);
+    }
+
+    #[test]
+    fn unsupported_options_and_unsafe_targets_are_refused() {
+        for line in ["-A u@h", "-L 1:h:2 u@h", "-o ProxyJump=x u@h", "-o StrictHostKeyChecking=no u@h", "-o", "-- -oX"] {
+            assert!(parse(arguments(line)).is_err(), "{line}");
+        }
     }
 
     #[test]
@@ -680,7 +788,8 @@ mod tests {
         }));
         assert!(!is_transient(&Error::UnknownHostKey {
             host: String::new(),
-            fingerprint: String::new()
+            fingerprint: String::new(),
+            entry: String::new()
         }));
         assert!(!is_transient(&Error::Authentication { detail: String::new() }));
         assert!(!is_transient(&Error::Rejected { request: "exec" }));

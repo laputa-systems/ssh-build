@@ -1,10 +1,10 @@
-use data_encoding::BASE64_NOPAD;
+use data_encoding::{BASE64, BASE64_NOPAD};
 use oxish_proto::crypto::{CryptoProvider, Digest, Hash};
 use oxish_proto::named::{KeyExchangeAlgorithm, Named, PublicKeyAlgorithm};
 
 use crate::error::Error;
-use crate::known_hosts::{KnownHosts, Verdict};
-use crate::wire::SshReader;
+use crate::known_hosts::{self, KnownHosts, Verdict};
+use crate::wire::{SshReader, plain_text};
 
 /// A `SHA256:` fingerprint of an SSH public key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,10 +96,21 @@ impl HostTrust {
                 Verdict::Unknown => Err(Error::UnknownHostKey {
                     host: host.to_owned(),
                     fingerprint: fingerprint.to_owned(),
+                    entry: entry(host, port, host_key_blob)?,
                 }),
             },
         }
     }
+}
+
+fn entry(host: &str, port: u16, host_key_blob: &[u8]) -> Result<String, Error> {
+    let algorithm = SshReader::new(host_key_blob).text()?;
+    Ok(format!(
+        "{} {} {}",
+        known_hosts::endpoint_name(host, port),
+        plain_text(algorithm),
+        BASE64.encode(host_key_blob)
+    ))
 }
 
 /// The SHA-256 fingerprint of an SSH public key blob.

@@ -383,8 +383,8 @@ struct AgentRequest {
     flags: u32,
 }
 
-/// A local agent that lists a decoy identity and then `chosen_algorithm`'s key, and signs with the
-/// latter. It returns the chosen key's public blob, and on join the requests and its listener.
+/// A local agent that lists a decoy identity and then `chosen_algorithm`'s key, and signs every
+/// request with the latter. It returns the chosen key's public blob, and on join the requests and its listener.
 fn recording_agent(
     socket: std::path::PathBuf,
     chosen_algorithm: &'static [u8],
@@ -544,4 +544,104 @@ fn an_agent_identity_that_is_not_ed25519_is_refused_before_signing() {
     let (requests, _) = agent.join().expect("agent");
     assert!(requests.iter().all(|request| request.kind != 13), "the agent was asked to sign");
     drop(peer);
+}
+
+/// Run a search against a peer that rejects the first `rejections` keys, and return the outcome and
+/// the public keys the client offered.
+fn search(
+    rejections: usize,
+    identity: impl FnOnce(&Peer) -> oxish_client::Identity,
+) -> (Result<(), Error>, Vec<Vec<u8>>, Peer) {
+    let (sender, received) = std::sync::mpsc::channel();
+    let peer = spawn(Behavior::default(), move |link| {
+        if link.try_recv().is_err() {
+            return;
+        }
+        link.send(&message(SERVICE_ACCEPT, &[&text(b"ssh-userauth")]));
+        let mut left = rejections;
+        while let Ok(request) = link.try_recv() {
+            if request.kind != USERAUTH_REQUEST {
+                continue;
+            }
+            let method_end = strings(&request.body)[..3].iter().map(|part| 4 + part.len()).sum::<usize>();
+            sender.send(strings(&request.body[method_end + 1..])[1].clone()).expect("offered key");
+            let refused = text(b"publickey");
+            let answer = if left == 0 { vec![USERAUTH_SUCCESS] } else { message(USERAUTH_FAILURE, &[&refused, &[0]]) };
+            left = left.saturating_sub(1);
+            link.send(&answer);
+        }
+    });
+    let mut config = peer.config(TIMEOUT);
+    config.identity = identity(&peer);
+    let mut connection = Connection::connect(&config).expect("connect");
+    let outcome = connection.authenticate();
+    drop(connection);
+    (outcome, received.iter().collect(), peer)
+}
+
+fn public_key(path: &std::path::Path) -> Vec<u8> {
+    let line = std::fs::read_to_string(path.with_extension("pub")).expect("public key");
+    data_encoding::BASE64
+        .decode(line.split_whitespace().nth(1).expect("key field").as_bytes())
+        .expect("base64")
+}
+
+#[test]
+fn a_search_offers_each_file_and_then_each_agent_identity_until_one_is_accepted() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let socket = directory.path().join("agent.sock");
+    let (last, agent) = recording_agent(socket.clone(), b"ssh-ed25519");
+    let (outcome, offered, peer) = search(2, |peer| oxish_client::Identity::Search {
+        files: vec![directory.path().join("absent"), peer.key.clone(), peer.key.clone()],
+        agent: Some(socket),
+        files_only: false,
+    });
+    outcome.expect("the third identity is accepted");
+    assert_eq!(offered.len(), 3, "a key was offered twice or left out");
+    assert_eq!(offered[0], public_key(&peer.key));
+    assert_eq!(offered[2], last);
+    let (requests, _) = agent.join().expect("agent");
+    assert_eq!(requests.iter().map(|request| request.kind).collect::<Vec<_>>(), [11, 13, 13]);
+    peer.finish();
+}
+
+#[test]
+fn a_search_limited_to_files_never_contacts_the_agent() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let socket = directory.path().join("agent.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let absent = directory.path().join("absent");
+    let (outcome, offered, peer) = search(9, |peer| oxish_client::Identity::Search {
+        files: vec![absent.clone(), peer.key.clone()],
+        agent: Some(socket),
+        files_only: true,
+    });
+    match outcome {
+        Err(Error::Authentication { detail }) => {
+            assert!(detail.contains(&format!("not offered: {}", absent.display())), "{detail}");
+        }
+        other => panic!("expected a rejection, got {other:?}"),
+    }
+    assert_eq!(offered, [public_key(&peer.key)]);
+    assert!(listener.accept().is_err(), "the agent was contacted");
+    peer.finish();
+}
+
+#[test]
+fn a_dead_agent_socket_does_not_hide_a_usable_key_file() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let socket = directory.path().join("gone.sock");
+    let named = socket.display().to_string();
+    let (outcome, offered, peer) = search(9, |peer| oxish_client::Identity::Search {
+        files: vec![peer.key.clone()],
+        agent: Some(socket),
+        files_only: false,
+    });
+    assert!(
+        matches!(&outcome, Err(Error::Authentication { detail }) if detail.contains(&named)),
+        "{outcome:?}"
+    );
+    assert_eq!(offered.len(), 1);
+    peer.finish();
 }
