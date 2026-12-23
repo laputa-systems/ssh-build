@@ -1,16 +1,16 @@
 {
   "repo": "joshuarli/ish",
-  "tag": "release-90ba1f58d3fdad1f1810978dafd7b42984771224",
+  "tag": "release-c5b095808a37c87be239bdb0f83134d0e7ac6a32",
   "assets": {
     "aarch64-unknown-linux-musl": {
       "name": "ish-aarch64-unknown-linux-musl-static.tar.xz",
       "member": "ish-aarch64-unknown-linux-musl-static",
-      "sha256": "9318ea867d07c302ca6fb319bdd4ccddfea094599e5d81ec38fb74949fd51869"
+      "sha256": "4f52dbde9a46b72e457d5548126b5f2c1c7c7ec4b1e795f61019a9382491d08e"
     },
     "x86_64-unknown-linux-musl": {
       "name": "ish-x86_64-unknown-linux-musl-static.tar.xz",
       "member": "ish-x86_64-unknown-linux-musl-static",
-      "sha256": "81a5bcd343d4fe7ff48c1ef9031a1d7c663e2e135e32c7f63a3f48bb2d369427"
+      "sha256": "509aca2edf045b3de9a06768ed916c64bdac9fc71a7a4e7701b69b2cb9e52d3b"
     }
   }
 }
