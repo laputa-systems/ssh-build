@@ -13,7 +13,6 @@ fail() { echo "fetch-ish: $*" >&2; exit 1; }
 
 command -v gh >/dev/null || fail "gh not found"
 command -v jaq >/dev/null || fail "jaq not found"
-command -v unzip >/dev/null || fail "unzip not found"
 
 triple=${1:-}
 if [ -z "$triple" ]; then
@@ -41,10 +40,8 @@ if [ ! -x "$dest/ish" ]; then
     [ "$got" = "$want" ] || fail "$asset sha256 $got does not match the pin $want"
     listed=$(awk -v a="$asset" '$2 == a { print $1 }' "$stage/SHA256SUMS")
     [ "$listed" = "$want" ] || fail "release SHA256SUMS lists $listed for $asset, pin is $want"
-    members=$(unzip -Z1 "$stage/$asset")
-    [ "$members" = "$member" ] || fail "$asset holds '$members', the pin expects only $member"
     mkdir -p "$dest"
-    unzip -p "$stage/$asset" "$member" > "$dest/ish"
+    tar -xJOf "$stage/$asset" "$member" > "$dest/ish" || fail "$asset has no member $member"
     chmod 755 "$dest/ish"
     rm -rf "$stage"
 fi
