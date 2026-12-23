@@ -61,6 +61,8 @@ pub struct ClientConfig {
     /// The most time connecting, authenticating and each key exchange may take in all,
     /// however steadily the peer sends.
     pub deadline: Duration,
+    /// A tighter limit than `deadline` for connecting, up to and including host-key verification.
+    pub connect_deadline: Option<Duration>,
     /// Reports that the caller wants connecting or authenticating abandoned.
     pub interrupt: Option<Interrupt>,
 }
@@ -77,6 +79,7 @@ impl fmt::Debug for ClientConfig {
             .field("timeout", &self.timeout)
             .field("rekey", &self.rekey)
             .field("deadline", &self.deadline)
+            .field("connect_deadline", &self.connect_deadline)
             .finish_non_exhaustive()
     }
 }
@@ -100,6 +103,7 @@ impl ClientConfig {
             timeout,
             rekey: RekeyLimits::default(),
             deadline: timeout.max(DEFAULT_PHASE_DEADLINE),
+            connect_deadline: None,
             interrupt: None,
         }
     }
@@ -149,7 +153,7 @@ impl Connection {
             &config.host,
             config.port,
             config.timeout,
-            config.deadline,
+            config.connect_deadline.unwrap_or(config.deadline),
             config.interrupt.clone(),
             provider,
         )?;

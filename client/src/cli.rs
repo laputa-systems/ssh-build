@@ -1,8 +1,11 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::ssh_config::{self, Settings};
 use crate::wire::Interrupt;
 use crate::{ClientConfig, Error, Fingerprint, HostTrust, Identity, KnownHosts};
+
+const DEFAULT_PORT: u16 = 22;
 
 /// How the server's host key is trusted. There is no trust on first use.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,6 +14,8 @@ pub enum Trust {
     Pinned(String),
     /// An OpenSSH `known_hosts` file.
     KnownHosts(PathBuf),
+    /// The user's own `known_hosts` file, which trusts nothing while it does not exist.
+    UserKnownHosts(PathBuf),
 }
 
 /// How the client proves its identity.
@@ -24,6 +29,15 @@ pub enum Credential {
         socket: PathBuf,
         /// The `SHA256:` fingerprint of the identity.
         identity: String,
+    },
+    /// Key files and agent identities offered in turn, as [`Identity::Search`] describes.
+    Search {
+        /// The private key files.
+        files: Vec<PathBuf>,
+        /// The agent's socket.
+        agent: Option<PathBuf>,
+        /// Whether to leave out agent identities that no file names.
+        files_only: bool,
     },
 }
 
@@ -43,14 +57,16 @@ pub fn value(args: &mut impl Iterator<Item = String>, option: &str) -> Result<St
     args.next().ok_or_else(|| format!("{option} needs a value"))
 }
 
-/// Split `user@host`, both parts non-empty.
-pub fn split_target(target: &str) -> Result<(String, String), String> {
-    match target.rsplit_once('@') {
-        Some((user, host)) if !user.is_empty() && !host.is_empty() => {
-            Ok((user.to_owned(), host.to_owned()))
-        }
-        _ => Err("the target must be user@host".to_owned()),
+/// Split `[user@]host` at the last `@`. Neither part may be empty.
+pub fn split_target(target: &str) -> Result<(Option<String>, String), String> {
+    let (user, host) = match target.rsplit_once('@') {
+        Some((user, host)) => (Some(user), host),
+        None => (None, target),
+    };
+    if user == Some("") || host.is_empty() || host.starts_with('-') {
+        return Err("the target must be [user@]host".to_owned());
     }
+    Ok((user.map(str::to_owned), host.to_owned()))
 }
 
 /// Collects the connection flags every OxiSH client shares: the port flag the tool chooses,
@@ -58,7 +74,7 @@ pub fn split_target(target: &str) -> Result<(String, String), String> {
 #[derive(Debug, Clone)]
 pub struct ConnectArgs {
     port_flag: &'static str,
-    port: u16,
+    port: Option<u16>,
     key: Option<PathBuf>,
     agent: Option<PathBuf>,
     agent_identity: Option<String>,
@@ -67,12 +83,12 @@ pub struct ConnectArgs {
 }
 
 impl ConnectArgs {
-    /// Start with port 22. `port_flag` is `-p` for `oxish` and `-P` for `oxish-sftp` and
+    /// Start with nothing named. `port_flag` is `-p` for `oxish` and `-P` for `oxish-sftp` and
     /// `oxish-scp`, as in OpenSSH.
     pub fn new(port_flag: &'static str) -> Self {
         Self {
             port_flag,
-            port: 22,
+            port: None,
             key: None,
             agent: None,
             agent_identity: None,
@@ -88,9 +104,10 @@ impl ConnectArgs {
         args: &mut impl Iterator<Item = String>,
     ) -> Result<bool, String> {
         if flag == self.port_flag {
-            self.port = value(args, flag)?
+            let port = value(args, flag)?
                 .parse()
                 .map_err(|_| format!("{flag} needs a port number"))?;
+            self.port = Some(port);
             return Ok(true);
         }
         match flag {
@@ -104,33 +121,79 @@ impl ConnectArgs {
         Ok(true)
     }
 
-    /// Check the flags against each other and fill in the default key.
+    /// Check the flags against each other and fill in port 22 and the default key.
     pub fn finish(self) -> Result<Connect, String> {
-        let credential = match (self.key, self.agent, self.agent_identity) {
-            (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
-                return Err("-i and --agent are exclusive".to_owned());
-            }
-            (None, Some(socket), Some(identity)) => Credential::Agent { socket, identity },
-            (None, Some(_), None) => return Err("--agent needs --agent-identity".to_owned()),
-            (None, None, Some(_)) => return Err("--agent-identity needs --agent".to_owned()),
-            (Some(key), None, None) => Credential::Key(key),
-            (None, None, None) => {
-                let home =
-                    std::env::var_os("HOME").ok_or_else(|| "no -i and HOME is unset".to_owned())?;
-                Credential::Key(PathBuf::from(home).join(".ssh/id_ed25519"))
+        let credential = match self.credential()? {
+            Some(credential) => credential,
+            None => {
+                let home = ssh_config::home_directory().ok_or("no -i and HOME is unset")?;
+                Credential::Key(home.join(".ssh/id_ed25519"))
             }
         };
-        let trust = match (self.host_key, self.known_hosts) {
-            (Some(pin), None) => Trust::Pinned(pin),
-            (None, Some(path)) => Trust::KnownHosts(path),
-            (None, None) => return Err("one of --host-key and --known-hosts is required".to_owned()),
-            (Some(_), Some(_)) => return Err("--host-key and --known-hosts are exclusive".to_owned()),
-        };
+        let trust = self.trust()?.ok_or("one of --host-key and --known-hosts is required")?;
         Ok(Connect {
-            port: self.port,
+            port: self.port.unwrap_or(DEFAULT_PORT),
             credential,
             trust,
         })
+    }
+
+    /// Check the flags against each other and fill in what they leave open the way `ssh` does: from
+    /// `settings`, then `~/.ssh/id_ed25519`, the agent at `SSH_AUTH_SOCK` and `~/.ssh/known_hosts`.
+    ///
+    /// `-i` stays exact: only that key is offered, through the agent when the file is encrypted.
+    pub fn finish_with(self, settings: &Settings) -> Result<Connect, String> {
+        let home = ssh_config::home_directory();
+        let agent = std::env::var_os("SSH_AUTH_SOCK").filter(|socket| !socket.is_empty()).map(PathBuf::from);
+        let credential = match self.credential()? {
+            Some(Credential::Key(key)) => Credential::Search {
+                files: vec![key],
+                agent,
+                files_only: true,
+            },
+            Some(credential) => credential,
+            None => Credential::Search {
+                files: if settings.identity_files.is_empty() {
+                    home.iter().map(|home| home.join(".ssh/id_ed25519")).collect()
+                } else {
+                    settings.identity_files.clone()
+                },
+                agent,
+                files_only: settings.identities_only == Some(true),
+            },
+        };
+        let trust = match self.trust()? {
+            Some(trust) => trust,
+            None => {
+                let home = home.ok_or("one of --host-key and --known-hosts is required while HOME is unset")?;
+                Trust::UserKnownHosts(home.join(".ssh/known_hosts"))
+            }
+        };
+        Ok(Connect {
+            port: self.port.or(settings.port).unwrap_or(DEFAULT_PORT),
+            credential,
+            trust,
+        })
+    }
+
+    fn credential(&self) -> Result<Option<Credential>, String> {
+        match (self.key.clone(), self.agent.clone(), self.agent_identity.clone()) {
+            (Some(_), Some(_), _) | (Some(_), _, Some(_)) => Err("-i and --agent are exclusive".to_owned()),
+            (None, Some(socket), Some(identity)) => Ok(Some(Credential::Agent { socket, identity })),
+            (None, Some(_), None) => Err("--agent needs --agent-identity".to_owned()),
+            (None, None, Some(_)) => Err("--agent-identity needs --agent".to_owned()),
+            (Some(key), None, None) => Ok(Some(Credential::Key(key))),
+            (None, None, None) => Ok(None),
+        }
+    }
+
+    fn trust(&self) -> Result<Option<Trust>, String> {
+        match (self.host_key.clone(), self.known_hosts.clone()) {
+            (Some(_), Some(_)) => Err("--host-key and --known-hosts are exclusive".to_owned()),
+            (Some(pin), None) => Ok(Some(Trust::Pinned(pin))),
+            (None, Some(path)) => Ok(Some(Trust::KnownHosts(path))),
+            (None, None) => Ok(None),
+        }
     }
 }
 
@@ -149,15 +212,27 @@ impl Connect {
                 socket: socket.clone(),
                 fingerprint: Fingerprint::parse(identity)?,
             },
+            Credential::Search { files, agent, files_only } => Identity::Search {
+                files: files.clone(),
+                agent: agent.clone(),
+                files_only: *files_only,
+            },
         };
         let trust = match &self.trust {
             Trust::Pinned(pin) => HostTrust::Pinned(Fingerprint::parse(pin)?),
-            Trust::KnownHosts(path) => HostTrust::KnownHosts(KnownHosts::from_file(path)?),
+            Trust::UserKnownHosts(path) if is_missing(path) => HostTrust::KnownHosts(KnownHosts::default()),
+            Trust::KnownHosts(path) | Trust::UserKnownHosts(path) => {
+                HostTrust::KnownHosts(KnownHosts::from_file(path)?)
+            }
         };
         let mut config = ClientConfig::new(host, self.port, user, identity, trust, timeout);
         config.interrupt = interrupt;
         Ok(config)
     }
+}
+
+fn is_missing(path: &Path) -> bool {
+    std::fs::metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// A `[user@]host[:path]` argument.

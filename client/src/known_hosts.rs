@@ -3,20 +3,29 @@ use std::path::Path;
 use data_encoding::BASE64;
 
 use crate::error::Error;
+use crate::hashed_host::HashedHost;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Hosts {
+    Patterns(Vec<String>),
+    Hashed(HashedHost),
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Entry {
     revoked: bool,
-    patterns: Vec<String>,
+    hosts: Hosts,
     blob: Vec<u8>,
 }
 
 /// Host keys read from an OpenSSH `known_hosts` file.
 ///
 /// Plain host names, `[host]:port` forms, comma lists, `*` and `?` wildcards,
-/// `!` negation and `@revoked` markers are honored. Hashed entries and
-/// `@cert-authority` markers are refused rather than skipped, so a file that
-/// relies on them never silently trusts less or more than its author meant.
+/// `!` negation, hashed names and `@revoked` markers are honored. A line that
+/// cannot make a host trusted here (`@cert-authority`, an unknown marker, a
+/// malformed entry) is skipped, which can only trust less than its author
+/// meant. A `@revoked` line that cannot be read fails the whole file, because
+/// skipping it would trust more.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct KnownHosts {
     entries: Vec<Entry>,
@@ -41,85 +50,77 @@ fn invalid(line: usize, detail: &str) -> Error {
     }
 }
 
-fn unsupported(line: usize, detail: &str) -> Error {
-    Error::UnsupportedTrust {
-        detail: format!("known_hosts line {line}: {detail}"),
+fn parse_entry(fields: &mut std::str::SplitWhitespace<'_>, revoked: bool) -> Result<Entry, &'static str> {
+    let names = fields.next().ok_or("missing host")?;
+    let key_type = fields.next().ok_or("missing key type")?;
+    let encoded = fields.next().ok_or("missing key")?;
+    let blob = BASE64.decode(encoded.as_bytes()).map_err(|_| "key is not base64")?;
+    let declared = blob
+        .get(4..)
+        .zip(blob.get(..4))
+        .and_then(|(rest, length)| {
+            let length = u32::from_be_bytes(length.try_into().ok()?) as usize;
+            rest.get(..length)
+        })
+        .ok_or("key blob is truncated")?;
+    if declared != key_type.as_bytes() {
+        return Err("key type differs from the key blob");
     }
+    let hosts = if names.starts_with('|') {
+        Hosts::Hashed(HashedHost::parse(names).ok_or("malformed hashed host name")?)
+    } else {
+        let patterns = names
+            .split(',')
+            .map(|pattern| pattern.to_ascii_lowercase())
+            .collect::<Vec<_>>();
+        if patterns.iter().any(|pattern| pattern.is_empty() || pattern == "!") {
+            return Err("empty host pattern");
+        }
+        Hosts::Patterns(patterns)
+    };
+    Ok(Entry { revoked, hosts, blob })
+}
+
+/// The name `known_hosts` lists an endpoint under.
+pub(crate) fn endpoint_name(host: &str, port: u16) -> String {
+    let host = host.to_ascii_lowercase();
+    if port == 22 { host } else { format!("[{host}]:{port}") }
 }
 
 impl KnownHosts {
     /// Read and parse a `known_hosts` file.
     pub fn from_file(path: &Path) -> Result<Self, Error> {
-        let text = std::fs::read_to_string(path).map_err(|error| Error::InvalidTrust {
+        let bytes = std::fs::read(path).map_err(|error| Error::InvalidTrust {
             detail: format!("cannot read {}: {error}", path.display()),
         })?;
-        Self::parse(&text)
+        Self::parse(&String::from_utf8_lossy(&bytes))
     }
 
-    /// Parse `known_hosts` text, refusing anything this client cannot honor.
+    /// Parse `known_hosts` text. Only a malformed `@revoked` line is an error.
     pub fn parse(text: &str) -> Result<Self, Error> {
         let mut entries = Vec::new();
         for (index, line) in text.lines().enumerate() {
-            let number = index + 1;
             let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
+            if line.starts_with('#') {
                 continue;
             }
             let mut fields = line.split_whitespace();
-            let mut first = fields.next().ok_or_else(|| invalid(number, "empty entry"))?;
-            let mut revoked = false;
-            if first.starts_with('@') {
-                match first {
-                    "@revoked" => revoked = true,
-                    "@cert-authority" => {
-                        return Err(unsupported(number, "certificate authorities are not supported"));
-                    }
-                    _ => return Err(invalid(number, "unknown marker")),
-                }
-                first = fields.next().ok_or_else(|| invalid(number, "marker without a host"))?;
+            let revoked = line.starts_with("@revoked") && fields.next() == Some("@revoked");
+            if !revoked && line.starts_with('@') {
+                continue;
             }
-            if first.starts_with('|') {
-                return Err(unsupported(number, "hashed host names are not supported"));
+            match parse_entry(&mut fields, revoked) {
+                Ok(entry) => entries.push(entry),
+                Err(detail) if revoked => return Err(invalid(index + 1, detail)),
+                Err(_) => {}
             }
-            let key_type = fields.next().ok_or_else(|| invalid(number, "missing key type"))?;
-            let encoded = fields.next().ok_or_else(|| invalid(number, "missing key"))?;
-            let blob = BASE64
-                .decode(encoded.as_bytes())
-                .map_err(|_| invalid(number, "key is not base64"))?;
-            let declared = blob
-                .get(4..)
-                .zip(blob.get(..4))
-                .and_then(|(rest, length)| {
-                    let length = u32::from_be_bytes(length.try_into().ok()?) as usize;
-                    rest.get(..length)
-                })
-                .ok_or_else(|| invalid(number, "key blob is truncated"))?;
-            if declared != key_type.as_bytes() {
-                return Err(invalid(number, "key type differs from the key blob"));
-            }
-            let patterns = first
-                .split(',')
-                .map(|pattern| pattern.to_ascii_lowercase())
-                .collect::<Vec<_>>();
-            if patterns.iter().any(|pattern| pattern.is_empty() || pattern == "!") {
-                return Err(invalid(number, "empty host pattern"));
-            }
-            entries.push(Entry {
-                revoked,
-                patterns,
-                blob,
-            });
         }
         Ok(Self { entries })
     }
 
     /// Judge the key a server presented for an endpoint.
     pub fn judge(&self, host: &str, port: u16, blob: &[u8]) -> Verdict {
-        let name = if port == 22 {
-            host.to_ascii_lowercase()
-        } else {
-            format!("[{}]:{port}", host.to_ascii_lowercase())
-        };
+        let name = endpoint_name(host, port);
         let mut named = false;
         let mut trusted = false;
         for entry in self.entries.iter().filter(|entry| entry.matches(&name)) {
@@ -142,16 +143,24 @@ impl KnownHosts {
 
 impl Entry {
     fn matches(&self, name: &str) -> bool {
-        let mut matched = false;
-        for pattern in &self.patterns {
-            match pattern.strip_prefix('!') {
-                Some(negated) if glob(negated, name) => return false,
-                Some(_) => {}
-                None => matched |= glob(pattern, name),
-            }
+        match &self.hosts {
+            Hosts::Patterns(patterns) => matches_patterns(patterns, name),
+            Hosts::Hashed(hashed) => hashed.matches(name),
         }
-        matched
     }
+}
+
+/// Whether `name` matches a pattern of the list and none of its `!` patterns.
+pub(crate) fn matches_patterns(patterns: &[String], name: &str) -> bool {
+    let mut matched = false;
+    for pattern in patterns {
+        match pattern.strip_prefix('!') {
+            Some(negated) if glob(negated, name) => return false,
+            Some(_) => {}
+            None => matched |= glob(pattern, name),
+        }
+    }
+    matched
 }
 
 fn glob(pattern: &str, name: &str) -> bool {
@@ -242,27 +251,60 @@ mod tests {
         assert_eq!(hosts.judge("web.example", 22, &blob("a")), Verdict::Trusted);
     }
 
+    // `ssh-keygen -H` wrote these for web.example and [web.example]:2222.
+    const HASHED: &str = "|1|BByjtf+n8QUlcC7UdgdY/JvAne8=|ioGuqmPvUT4hCP8697+J57axll8=";
+    const HASHED_2222: &str = "|1|fsRwPoKrgRYL3bWHtpXZewqA000=|aV2nb1ICaYj9k8/Es5kEA/W+vIU=";
+
     #[test]
-    fn hashed_and_certificate_authority_entries_are_refused() {
-        let hashed = line("|1|c2FsdA==|aGFzaA==", "a");
-        assert!(matches!(KnownHosts::parse(&hashed), Err(Error::UnsupportedTrust { .. })));
-        let authority = format!("@cert-authority {}", line("*.example", "a"));
-        assert!(matches!(KnownHosts::parse(&authority), Err(Error::UnsupportedTrust { .. })));
+    fn a_hashed_name_is_looked_up_like_a_plain_one() {
+        let hosts = KnownHosts::parse(&(line(HASHED, "a") + &line(HASHED_2222, "b"))).expect("parses");
+        assert_eq!(hosts.judge("WEB.example", 22, &blob("a")), Verdict::Trusted);
+        assert_eq!(hosts.judge("web.example", 22, &blob("b")), Verdict::Changed);
+        assert_eq!(hosts.judge("web.example", 2222, &blob("b")), Verdict::Trusted);
+        assert_eq!(hosts.judge("db.example", 22, &blob("a")), Verdict::Unknown);
+        assert_eq!(hosts.judge("web.example", 2223, &blob("b")), Verdict::Unknown);
     }
 
     #[test]
-    fn malformed_trust_material_fails_closed() {
-        for bad in [
+    fn a_revocation_can_name_a_hashed_host() {
+        let text = line("web.example", "a") + &format!("@revoked {}", line(HASHED, "a"));
+        let hosts = KnownHosts::parse(&text).expect("parses");
+        assert_eq!(hosts.judge("web.example", 22, &blob("a")), Verdict::Revoked);
+    }
+
+    #[test]
+    fn unusable_lines_trust_nothing_and_leave_the_rest_usable() {
+        let authority = format!("@cert-authority {}", line("*.example", "ca"));
+        for unusable in [
+            authority.as_str(),
+            "@bogus web.example ssh-ed25519 AAAA\n",
             "web.example ssh-ed25519\n",
             "web.example ssh-ed25519 not*base64\n",
             "web.example ssh-rsa AAAAC3NzaC1lZDI1NTE5AAAAIA==\n",
-            "@bogus web.example ssh-ed25519 AAAA\n",
             "web.example,,x ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAAA==\n",
+            "|1|c2FsdA==|aGFzaA== ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAAA==\n",
+            "|2|x|y ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAAA==\n",
+            "web.example 1024 35 1234567890\n",
         ] {
-            assert!(
-                matches!(KnownHosts::parse(bad), Err(Error::InvalidTrust { .. })),
-                "{bad:?} should be rejected"
-            );
+            let alone = KnownHosts::parse(unusable).expect("skipped");
+            assert_eq!(alone, KnownHosts::default(), "{unusable:?}");
+            let mixed = KnownHosts::parse(&(unusable.to_owned() + &line("web.example", "a"))).expect("parses");
+            assert_eq!(mixed.judge("web.example", 22, &blob("a")), Verdict::Trusted, "{unusable:?}");
+            assert_eq!(mixed.judge("web.example", 22, &blob("ca")), Verdict::Changed, "{unusable:?}");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_revocation_fails_the_whole_file() {
+        for bad in [
+            "@revoked\n",
+            "@revoked web.example ssh-ed25519\n",
+            "@revoked web.example ssh-ed25519 not*base64\n",
+            "@revoked web.example ssh-rsa AAAAC3NzaC1lZDI1NTE5AAAAIA==\n",
+            "@revoked |1|c2FsdA==|aGFzaA== ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAAA==\n",
+        ] {
+            let text = line("web.example", "a") + bad;
+            assert!(matches!(KnownHosts::parse(&text), Err(Error::InvalidTrust { .. })), "{bad:?}");
         }
     }
 

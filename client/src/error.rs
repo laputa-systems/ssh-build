@@ -46,16 +46,13 @@ pub enum Error {
         host: String,
         /// The fingerprint the server presented.
         fingerprint: String,
+        /// The `known_hosts` line that would trust the presented key for this endpoint.
+        entry: String,
     },
     /// The trust material lists the server's key as revoked.
     RevokedHostKey {
         /// The fingerprint the server presented.
         fingerprint: String,
-    },
-    /// The trust material uses a feature the client does not implement.
-    UnsupportedTrust {
-        /// What is unsupported.
-        detail: String,
     },
     /// The trust material is malformed or unreadable.
     InvalidTrust {
@@ -161,13 +158,12 @@ impl fmt::Display for Error {
             Self::HostKeyMismatch { expected, actual } => {
                 write!(formatter, "host key mismatch: expected {expected}, got {actual}")
             }
-            Self::UnknownHostKey { host, fingerprint } => {
+            Self::UnknownHostKey { host, fingerprint, .. } => {
                 write!(formatter, "no trusted host key for {host}; server presented {fingerprint}")
             }
             Self::RevokedHostKey { fingerprint } => {
                 write!(formatter, "host key {fingerprint} is revoked")
             }
-            Self::UnsupportedTrust { detail } => write!(formatter, "unsupported trust material: {detail}"),
             Self::InvalidTrust { detail } => write!(formatter, "invalid trust material: {detail}"),
             Self::HostKey { detail } => write!(formatter, "host key verification failed: {detail}"),
             Self::UnsupportedAlgorithm { category, name } => {
@@ -176,7 +172,10 @@ impl fmt::Display for Error {
             Self::StrictKexUnsupported => write!(formatter, "server does not support strict key exchange"),
             Self::KeyFile { detail } => write!(formatter, "SSH key file: {detail}"),
             Self::Agent { detail } => write!(formatter, "ssh-agent: {detail}"),
-            Self::EncryptedKey => write!(formatter, "encrypted SSH keys are unsupported"),
+            Self::EncryptedKey => write!(
+                formatter,
+                "the private key is encrypted, which this client cannot read; add it to an ssh-agent and set SSH_AUTH_SOCK"
+            ),
             Self::Authentication { detail } => write!(formatter, "authentication failed: {detail}"),
             Self::Channel { detail } => write!(formatter, "SSH channel failed: {detail}"),
             Self::NotSubmitted { detail } => {

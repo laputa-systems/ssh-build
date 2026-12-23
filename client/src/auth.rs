@@ -1,7 +1,10 @@
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::str::FromStr;
 
 use data_encoding::BASE64;
@@ -89,37 +92,41 @@ fn read_key_file(path: &Path) -> Result<Zeroizing<String>, Error> {
 }
 
 fn is_encrypted(text: &str) -> bool {
-    if text.contains("Proc-Type: 4,ENCRYPTED") {
-        return true;
-    }
-    let Some(body) = text
+    text.contains("Proc-Type: 4,ENCRYPTED")
+        || open_envelope(text).is_some_and(|envelope| {
+            SshReader::new(&envelope)
+                .string()
+                .is_ok_and(|cipher| cipher != b"none")
+        })
+}
+
+/// The first public key blob of an OpenSSH private key, which encryption leaves readable.
+fn public_blob(text: &str) -> Option<Vec<u8>> {
+    let envelope = open_envelope(text)?;
+    let mut reader = SshReader::new(&envelope);
+    let _cipher = reader.string().ok()?;
+    let _kdf = reader.string().ok()?;
+    let _kdf_options = reader.string().ok()?;
+    let _count = reader.u32().ok()?;
+    Some(reader.string().ok()?.to_vec())
+}
+
+/// The decoded body of an OpenSSH private key after its magic.
+fn open_envelope(text: &str) -> Option<Zeroizing<Vec<u8>>> {
+    let body = text
         .split("-----BEGIN OPENSSH PRIVATE KEY-----")
-        .nth(1)
-        .and_then(|rest| rest.split("-----END OPENSSH PRIVATE KEY-----").next())
-    else {
-        return false;
-    };
+        .nth(1)?
+        .split("-----END OPENSSH PRIVATE KEY-----")
+        .next()?;
     let mut compact = Zeroizing::new(String::with_capacity(body.len()));
     compact.extend(body.chars().filter(|character| !character.is_whitespace()));
-    let Ok(size) = BASE64.decode_len(compact.len()) else {
-        return false;
-    };
+    let size = BASE64.decode_len(compact.len()).ok()?;
     let mut decoded = Zeroizing::new(vec![0; size]);
-    let Ok(size) = BASE64.decode_mut(compact.as_bytes(), &mut decoded) else {
-        return false;
-    };
+    let size = BASE64.decode_mut(compact.as_bytes(), &mut decoded).ok()?;
     decoded.truncate(size);
-    let Some(rest) = decoded.strip_prefix(b"openssh-key-v1\0") else {
-        return false;
-    };
-    let Some(length) = rest.get(..4) else {
-        return false;
-    };
-    let length = u32::from_be_bytes([length[0], length[1], length[2], length[3]]) as usize;
-    let Some(cipher) = rest.get(4..4 + length) else {
-        return false;
-    };
-    cipher != b"none"
+    decoded
+        .strip_prefix(b"openssh-key-v1\0")
+        .map(|rest| Zeroizing::new(rest.to_vec()))
 }
 
 /// Where the signing key lives.
@@ -134,6 +141,18 @@ pub enum Identity {
         /// The fingerprint of the identity to sign with.
         fingerprint: Fingerprint,
     },
+    /// Several Ed25519 identities, offered in turn until the server accepts one.
+    ///
+    /// Each usable key file comes first, in order; an encrypted one signs through the agent when
+    /// the agent holds it. The agent's other identities follow unless `files_only` is set.
+    Search {
+        /// Private-key files. An unusable one is passed over and named if no identity works.
+        files: Vec<PathBuf>,
+        /// An ssh-agent's Unix socket, contacted only once an identity from it is needed.
+        agent: Option<PathBuf>,
+        /// Whether to leave out agent identities that no file names.
+        files_only: bool,
+    },
 }
 
 type Signer = dyn FnMut(&[u8]) -> Result<Vec<u8>, Error>;
@@ -143,59 +162,208 @@ struct Credential {
     sign: Box<Signer>,
 }
 
-fn credential(
-    identity: &Identity,
+fn file_credential(key: Box<dyn SigningKey>) -> Credential {
+    let mut public_key = Vec::new();
+    key.algorithm().encode(&mut public_key);
+    key.public_key().encode(&mut public_key);
+    Credential {
+        public_key,
+        sign: Box::new(move |data| {
+            let mut signature = Vec::new();
+            key.algorithm().encode(&mut signature);
+            key.sign(data).as_slice().encode(&mut signature);
+            Ok(signature)
+        }),
+    }
+}
+
+fn is_ed25519(blob: &[u8]) -> bool {
+    SshReader::new(blob)
+        .string()
+        .is_ok_and(|algorithm| algorithm == b"ssh-ed25519")
+}
+
+fn connect_agent(socket: &Path, transport: &Transport) -> Result<Agent, Error> {
+    Agent::connect_bounded(
+        socket,
+        transport.idle_timeout(),
+        transport.deadline(),
+        transport.interrupt(),
+    )
+}
+
+/// The credential of an identity that names exactly one key.
+fn agent_credential(
+    socket: &Path,
+    fingerprint: &Fingerprint,
     transport: &Transport,
     provider: &dyn CryptoProvider,
 ) -> Result<Credential, Error> {
-    match identity {
-        Identity::KeyFile(path) => {
-            let key = load_key(path, provider)?;
-            let algorithm = key.algorithm();
-            let mut public_key = Vec::new();
-            algorithm.encode(&mut public_key);
-            key.public_key().encode(&mut public_key);
-            Ok(Credential {
-                public_key,
-                sign: Box::new(move |data| {
-                    let mut signature = Vec::new();
-                    key.algorithm().encode(&mut signature);
-                    key.sign(data).as_slice().encode(&mut signature);
-                    Ok(signature)
-                }),
-            })
+    let mut agent = connect_agent(socket, transport)?;
+    let mut chosen = None;
+    for blob in agent.identities()? {
+        if crate::host_key::fingerprint(&blob, provider)? == fingerprint.as_str() {
+            chosen = Some(blob);
+            break;
         }
-        Identity::Agent {
-            socket,
-            fingerprint,
-        } => {
-            let mut agent = Agent::connect_bounded(
-                socket,
-                transport.idle_timeout(),
-                transport.deadline(),
-                transport.interrupt(),
-            )?;
-            let mut chosen = None;
-            for blob in agent.identities()? {
-                if crate::host_key::fingerprint(&blob, provider)? == fingerprint.as_str() {
-                    chosen = Some(blob);
-                    break;
-                }
-            }
-            let public_key = chosen.ok_or_else(|| Error::Agent {
-                detail: format!("agent holds no identity {}", fingerprint.as_str()),
-            })?;
-            if SshReader::new(&public_key).string()? != b"ssh-ed25519" {
-                return Err(Error::Agent {
-                    detail: "only Ed25519 identities are supported".to_owned(),
-                });
-            }
-            let blob = public_key.clone();
-            Ok(Credential {
-                public_key,
-                sign: Box::new(move |data| agent.sign(&blob, data)),
-            })
+    }
+    let public_key = chosen.ok_or_else(|| Error::Agent {
+        detail: format!("agent holds no identity {}", fingerprint.as_str()),
+    })?;
+    if !is_ed25519(&public_key) {
+        return Err(Error::Agent {
+            detail: "only Ed25519 identities are supported".to_owned(),
+        });
+    }
+    let blob = public_key.clone();
+    Ok(Credential {
+        public_key,
+        sign: Box::new(move |data| agent.sign(&blob, data)),
+    })
+}
+
+struct OpenAgent {
+    agent: Rc<RefCell<Agent>>,
+    identities: VecDeque<Vec<u8>>,
+}
+
+impl OpenAgent {
+    fn credential(&self, blob: Vec<u8>) -> Credential {
+        let agent = Rc::clone(&self.agent);
+        Credential {
+            public_key: blob.clone(),
+            sign: Box::new(move |data| agent.borrow_mut().sign(&blob, data)),
         }
+    }
+}
+
+/// The credentials still to offer.
+enum Offers {
+    One(Option<Credential>),
+    Search(Search),
+}
+
+struct Search {
+    files: VecDeque<PathBuf>,
+    socket: Option<PathBuf>,
+    agent: Option<OpenAgent>,
+    files_only: bool,
+    offered: Vec<Vec<u8>>,
+    passed_over: Vec<String>,
+}
+
+impl Offers {
+    fn new(
+        identity: &Identity,
+        transport: &Transport,
+        provider: &dyn CryptoProvider,
+    ) -> Result<Self, Error> {
+        Ok(match identity {
+            Identity::KeyFile(path) => Self::One(Some(file_credential(load_key(path, provider)?))),
+            Identity::Agent { socket, fingerprint } => {
+                Self::One(Some(agent_credential(socket, fingerprint, transport, provider)?))
+            }
+            Identity::Search { files, agent, files_only } => Self::Search(Search {
+                files: files.iter().cloned().collect(),
+                socket: agent.clone(),
+                agent: None,
+                files_only: *files_only,
+                offered: Vec::new(),
+                passed_over: Vec::new(),
+            }),
+        })
+    }
+
+    fn next(&mut self, transport: &Transport, provider: &dyn CryptoProvider) -> Result<Option<Credential>, Error> {
+        match self {
+            Self::One(credential) => Ok(credential.take()),
+            Self::Search(search) => search.next(transport, provider),
+        }
+    }
+
+    /// Why some of the named identities were not offered; empty when all were.
+    fn passed_over(&self) -> String {
+        match self {
+            Self::One(_) => String::new(),
+            Self::Search(search) => search.passed_over.join("; "),
+        }
+    }
+
+    fn nothing_usable(&self) -> Error {
+        let reasons = self.passed_over();
+        let reasons = if reasons.is_empty() { "ssh-agent holds no Ed25519 identity".to_owned() } else { reasons };
+        Error::KeyFile {
+            detail: format!("no usable identity: {reasons}"),
+        }
+    }
+}
+
+impl Search {
+    fn next(&mut self, transport: &Transport, provider: &dyn CryptoProvider) -> Result<Option<Credential>, Error> {
+        loop {
+            let credential = if let Some(path) = self.files.pop_front() {
+                self.load_file(&path, transport, provider)?
+            } else if self.files_only {
+                return Ok(None);
+            } else {
+                let Some(agent) = self.open_agent(transport)? else {
+                    return Ok(None);
+                };
+                let Some(blob) = agent.identities.pop_front() else {
+                    return Ok(None);
+                };
+                Some(agent.credential(blob))
+            };
+            if let Some(credential) = credential
+                && !self.offered.contains(&credential.public_key)
+            {
+                self.offered.push(credential.public_key.clone());
+                return Ok(Some(credential));
+            }
+        }
+    }
+
+    fn load_file(
+        &mut self,
+        path: &Path,
+        transport: &Transport,
+        provider: &dyn CryptoProvider,
+    ) -> Result<Option<Credential>, Error> {
+        match load_key(path, provider) {
+            Ok(key) => return Ok(Some(file_credential(key))),
+            Err(Error::EncryptedKey) => {}
+            Err(Error::KeyFile { detail }) => {
+                self.passed_over.push(detail);
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        }
+        let public = public_blob(&read_key_file(path)?);
+        if let Some(agent) = self.open_agent(transport)?
+            && let Some(blob) = agent.identities.iter().find(|blob| Some(*blob) == public.as_ref())
+        {
+            return Ok(Some(agent.credential(blob.clone())));
+        }
+        self.passed_over.push(format!("{}: {}", path.display(), Error::EncryptedKey));
+        Ok(None)
+    }
+
+    fn open_agent(&mut self, transport: &Transport) -> Result<Option<&mut OpenAgent>, Error> {
+        if let Some(socket) = self.socket.take() {
+            let opened = connect_agent(&socket, transport).and_then(|mut agent| {
+                let identities = agent.identities()?.into_iter().filter(|blob| is_ed25519(blob)).collect();
+                Ok(OpenAgent {
+                    agent: Rc::new(RefCell::new(agent)),
+                    identities,
+                })
+            });
+            match opened {
+                Ok(agent) => self.agent = Some(agent),
+                Err(Error::Agent { detail }) => self.passed_over.push(detail),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(self.agent.as_mut())
     }
 }
 
@@ -207,7 +375,10 @@ pub(crate) fn authenticate(
     session_id: &[u8],
     provider: &dyn CryptoProvider,
 ) -> Result<(), Error> {
-    let mut credential = credential(identity, connection.transport(), provider)?;
+    let mut offers = Offers::new(identity, connection.transport(), provider)?;
+    let Some(mut credential) = offers.next(connection.transport(), provider)? else {
+        return Err(offers.nothing_usable());
+    };
 
     connection.transport().send_raw(&service_request(SERVICE_USERAUTH))?;
     loop {
@@ -239,14 +410,43 @@ pub(crate) fn authenticate(
         }
     }
 
+    loop {
+        let (detail, may_offer_another) = match offer(connection, user, credential, session_id)? {
+            Answer::Accepted => return Ok(()),
+            Answer::Rejected { detail, may_offer_another } => (detail, may_offer_another),
+        };
+        let another = if may_offer_another {
+            offers.next(connection.transport(), provider)?
+        } else {
+            None
+        };
+        credential = another.ok_or_else(|| Error::Authentication {
+            detail: match offers.passed_over() {
+                reasons if reasons.is_empty() => detail,
+                reasons => format!("{detail}; not offered: {reasons}"),
+            },
+        })?;
+    }
+}
+
+enum Answer {
+    Accepted,
+    Rejected { detail: String, may_offer_another: bool },
+}
+
+fn offer(
+    connection: &mut Connection,
+    user: &str,
+    mut credential: Credential,
+    session_id: &[u8],
+) -> Result<Answer, Error> {
     let algorithm = PublicKeyAlgorithm::Ed25519;
-    let public_key = credential.public_key.clone();
     let signature_input = SignatureData {
         session_id,
         user_name: user,
         service_name: ServiceName::Connection,
         algorithm: algorithm.clone(),
-        public_key: &public_key,
+        public_key: &credential.public_key,
     }
     .encode();
     let signature = (credential.sign)(signature_input.as_bytes())?;
@@ -258,21 +458,25 @@ pub(crate) fn authenticate(
     MethodName::PublicKey.encode(&mut request);
     request.push(1);
     algorithm.encode(&mut request);
-    put_string(&mut request, &public_key);
+    put_string(&mut request, &credential.public_key);
     put_string(&mut request, &signature);
     connection.transport().send_raw(&request)?;
 
     loop {
         let packet = connection.next_message()?;
         match packet.message_type {
-            MessageType::UserAuthSuccess => return Ok(()),
+            MessageType::UserAuthSuccess => return Ok(Answer::Accepted),
             MessageType::UserAuthBanner => continue,
             MessageType::UserAuthFailure => {
                 let mut reader = SshReader::new(&packet.payload);
-                let methods = plain_text(&reader.name_list()?.join(","));
+                let methods = reader.name_list()?;
                 let partial = reader.u8()? != 0;
-                return Err(Error::Authentication {
-                    detail: format!("server rejected publickey; methods={methods} partial={partial}"),
+                return Ok(Answer::Rejected {
+                    may_offer_another: !partial && methods.iter().any(|method| method == "publickey"),
+                    detail: format!(
+                        "server rejected publickey; methods={} partial={partial}",
+                        plain_text(&methods.join(","))
+                    ),
                 });
             }
             MessageType::UserAuthPkOk => continue,

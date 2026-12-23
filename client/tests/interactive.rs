@@ -42,7 +42,7 @@ impl Target {
         let mut command = Command::new(env!("CARGO_BIN_EXE_oxish"));
         command
             .env("TERM", "xterm")
-            .args(["-p", &self.port, "-i", &self.key, "--host-key", &self.pin]);
+            .args(["-F", "none", "-p", &self.port, "-i", &self.key, "--host-key", &self.pin]);
         command
     }
 
@@ -423,7 +423,9 @@ fn a_wrong_host_key_fails_before_authentication() {
 #[test]
 fn trust_is_never_assumed() {
     let target = target();
+    let home = tempfile::tempdir().expect("tempdir");
     let output = Command::new(env!("CARGO_BIN_EXE_oxish"))
+        .env("HOME", home.path())
         .args(["-p", &target.port, "-i", &target.key])
         .args(["-T", &target.address(), "echo never"])
         .stdin(Stdio::null())
@@ -431,6 +433,8 @@ fn trust_is_never_assumed() {
         .expect("run oxish");
     assert_eq!(output.status.code(), Some(255));
     assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no trusted host key"));
+    assert_eq!(std::fs::read_dir(home.path()).expect("home").count(), 0, "the client wrote to HOME");
 }
 
 const UP: u8 = 0;

@@ -1,5 +1,5 @@
 Prefix: SSHB
-Next: 9
+Next: 10
 
 ### SSHB-4 · P1 · Login-mode OxiSH server with privilege-separated sessions
 
@@ -27,5 +27,14 @@ Next: 9
 - **Where:** `patches/openssh-peer/`, `test/openssh-*-parity.c` on branches `feat/graviola-openssh-peer` (AES-GCM, draft #30), `feat/graviola-openssh-x25519` (#31), `feat/graviola-openssh-ed25519` (#32) and `feat/graviola-openssh-chachapoly` (`bdbf72e`, ChaCha20-Poly1305, no PR); Graviola C facade on graviola `feat/openssh-gcm-ffi` through `feat/openssh-strict-chacha` (graviola drafts #16 to #18)
 - **Problem:** The adapters replace the peer OpenSSH's crypto with Graviola and pass differential parity tests against the LibreSSL peer, but no peer build uses them and full sshd interop never ran. Stuff's STUF-148 ledger (coordinator decision of 2026-12-05, owner may overrule) keeps the libcrypto-linked Alpine `openssh-server` fixtures and big-pile-of-zig's LibreSSL OpenSSH peer as independent interop peers, so nothing needs this peer now.
 - **Recommendation:** Resume only if the owner overrules that decision. Then wire the patches into a peer build, run full sshd interop against the owned clients, and integrate graviola's strict Ed25519 change before promoting #18.
+- **Fix with:** none
+- **Effort:** M
+
+### SSHB-9 · P3 · The OxiSH client cannot decrypt private keys
+
+- **Area:** client
+- **Where:** `client/src/auth.rs` (`load_key`)
+- **Problem:** An encrypted OpenSSH key file works only while an ssh-agent holds it, and the oxish archive has no agent. Decryption needs bcrypt-pbkdf (Blowfish and SHA-512) and AES-256-CTR, and Graviola offers neither bcrypt-pbkdf nor CTR mode.
+- **Recommendation:** Wait for a consumer that has no agent. Then add bcrypt-pbkdf and AES-256-CTR to the owned Graviola fork, not to this crate, and prompt on `/dev/tty` only when `BatchMode` is not set.
 - **Fix with:** none
 - **Effort:** M

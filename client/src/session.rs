@@ -50,6 +50,8 @@ pub struct SessionRequest {
     pub pty: Option<PtyRequest>,
     /// Variables to ask the server to set, by SSH `env` request.
     pub env: Vec<(String, String)>,
+    /// Variables to offer without asking for an answer, so a server may ignore them.
+    pub offered_env: Vec<(String, String)>,
     /// The whole-session deadline; without one only the interrupt ends a silent session.
     pub timeout: Option<Duration>,
     /// Interrupts a running session with TERM and waits briefly for its exit report.

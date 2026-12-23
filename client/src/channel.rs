@@ -149,6 +149,23 @@ impl Channel {
         self.request_with_reply(connection, "env", &body)
     }
 
+    /// Offer the server an environment variable for the command. The request wants no reply.
+    pub fn offer_environment(
+        &mut self,
+        connection: &mut Connection,
+        name: &str,
+        value: &str,
+    ) -> Result<(), Error> {
+        let mut request = Vec::new();
+        MessageType::ChannelRequest.encode(&mut request);
+        request.extend_from_slice(&self.remote_id.to_be_bytes());
+        put_string(&mut request, b"env");
+        request.push(0);
+        put_string(&mut request, name.as_bytes());
+        put_string(&mut request, value.as_bytes());
+        connection.transport().send_raw(&request)
+    }
+
     /// Ask the server to allocate a pseudo-terminal for the command and wait for its answer.
     pub fn request_pty(&mut self, connection: &mut Connection, pty: &PtyRequest) -> Result<(), Error> {
         let mut body = Vec::new();

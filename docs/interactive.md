@@ -38,7 +38,8 @@ The OpenSSH archive keeps shipping until phase 6.
 
 ### 1. Interactive client (SSHB-2)
 
-`oxish [-p port] [-i key | -A agent] [-o host-key=SHA256:… | known_hosts] user@host [command]`:
+`oxish [options] [user@]host [command]`; the [README](../README.md#oxish-client) owns its options,
+defaults and the settings it takes from `ssh_config`:
 
 - `pty-req` with the local `TERM`, size and the RFC 4254 terminal modes, then
   `shell` or `exec`; forward `window-change` on SIGWINCH.

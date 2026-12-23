@@ -251,6 +251,25 @@ has been downloaded and checked.
   links no run-time detection.
 - Two clean `--no-cache` builds of the Linux arm64 server are bit-for-bit identical.
 
+## Native client trust and settings
+
+- **Unknown keys are refused.** `oxish` never prompts, never writes `known_hosts` and has no setting
+  that accepts an unknown or changed host key; `StrictHostKeyChecking=no` and `accept-new` are errors.
+- **Unusable `known_hosts` lines are skipped.** `@cert-authority` lines, unknown markers and malformed
+  entries only ever add trust, so skipping them trusts less. A `@revoked` line that cannot be read
+  makes the whole file an error, because skipping it would trust more. Only the one file is read:
+  revocations in `/etc/ssh/ssh_known_hosts` have no effect.
+- **Hashed names use SHA-1 because the file format does.** The small implementation in
+  `client/src/hashed_host.rs` only finds the lines that name a host. Trust still needs the full key
+  to match, so a SHA-1 collision gives a server nothing. All other cryptography is Graviola's.
+- **Settings that cannot be honored are errors.** An ignored `ssh_config` keyword could be a
+  restriction, such as `HostKeyAlgorithms` or `ProxyJump`, so an unsupported one that applies to the
+  host stops the connection. A configuration file that somebody other than its owner can write, or
+  that belongs to neither the user nor root, is refused.
+- **Several identities may be offered.** Without `-i` or `--agent`, a server that rejects one key is
+  offered the next, so it learns the public keys and receives signatures bound to its own session.
+  Use `-i` or `IdentitiesOnly` to limit that. The agent is never forwarded.
+
 ## Native client cancellation
 
 An interrupted running command receives a best-effort SSH TERM request. The client waits at most
