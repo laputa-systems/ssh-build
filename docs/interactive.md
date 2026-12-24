@@ -116,7 +116,7 @@ Status: implemented in `vendor/oxish` (`--mode login`); see `README.md` for the 
 
 Laputa's `ssh-login` guest case (`guest/asterinas/ssh-login`) ran the oxish 0.2.0 server and client from
 `release-14ef69a` over loopback TCP on 2026-12-23, on Linux 7.2.9 and on the Asterinas kernel
-`cd753fd09` (`infra/asterinas/qualify.xsh -- ssh-login --backend both`). Every check passed on both:
+`37b7b61cc` (`infra/asterinas/qualify.xsh -- ssh-login --backend both`). Every check passed on both:
 
 - an accounts file that others can write, or that names root, is refused at start;
 - an unknown key and a `root` login are refused;
