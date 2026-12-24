@@ -7,9 +7,8 @@ way it consumes `llvm-prebuilt-musl`: a pinned URL and SHA-256 per
 architecture in a package definition.
 
 Status: phases 1 to 5 are implemented and exercised by `test/e2e-interactive.sh`.
-Login mode runs on Asterinas except for window changes, which need a newer kernel pin in Laputa
-(SSHB-4). Laputa ships the archive in place of Dropbear and the OpenSSH client; this repository still
-releases the OpenSSH client archive (SSHB-10).
+Login mode passes on Linux and on Laputa's Asterinas kernel. Laputa ships the archive in place of
+Dropbear and the OpenSSH client; this repository still releases the OpenSSH client archive (SSHB-10).
 
 ## Starting point
 
@@ -116,24 +115,20 @@ Status: implemented in `vendor/oxish` (`--mode login`); see `README.md` for the 
 `SECURITY.md` for the privilege model and what is not verified.
 
 Laputa's `ssh-login` guest case (`guest/asterinas/ssh-login`) ran the oxish 0.2.0 server and client from
-`release-14ef69a` over loopback TCP on 2026-12-23. "Pinned" is Laputa's Asterinas pin `2c23992d3`; "fixed" is that
-kernel with only the two fork fixes below.
+`release-14ef69a` over loopback TCP on 2026-12-23, on Linux 7.2.9 and on the Asterinas kernel
+`cd753fd09` (`infra/asterinas/qualify.xsh -- ssh-login --backend both`). Every check passed on both:
 
-| Property | Linux | Asterinas, pinned | Asterinas, fixed |
-| --- | --- | --- | --- |
-| Accounts file that others can write, or that names root, refused at start | pass | pass | pass |
-| Unknown key and `root` login refused | pass | pass | pass |
-| `exec` has the account's exact uid, gid and supplementary groups; root not regained | pass | pass | pass |
-| `exec` exit status and fatal signal reach the client | pass | pass | pass |
-| PTY allocated as controlling terminal with the client's window size | pass | pass | pass |
-| Window change reaches the session | pass | **fail** | pass |
-| Interactive shell's exit status reaches the client | pass | not reached | pass |
+- an accounts file that others can write, or that names root, is refused at start;
+- an unknown key and a `root` login are refused;
+- `exec` has the account's exact uid, gid and supplementary groups and cannot regain root;
+- `exec` exit status and fatal signal reach the client;
+- the terminal is the session's controlling terminal, with the client's window size;
+- a window change reaches the session, and the interactive shell's exit status reaches the client.
 
-The window change fails because the pinned kernel's `TIOCSWINSZ` sends no `SIGWINCH`, so the client never
-learns of the resize (fixed in the fork by `7fcd207a1`). With only that fix every check passes, but the guest
-sometimes hangs afterwards: a process whose last thread to exit is not its leader deadlocks while its
-children are reparented (fixed by `20f901216`). Neither is an OxiSH defect.
-SSHB-4 closes when Laputa pins a kernel with both and the case passes there.
+The kernel must contain the fork's `7fcd207a1` and `20f901216`. Without the first, `TIOCSWINSZ` sends no
+`SIGWINCH` and the client never learns of a resize. Without the second, a process whose last thread to exit is
+not its leader can deadlock while its children are reparented, and the guest hangs. Laputa's earlier pin
+`2c23992d3` lacked both and failed at the window change.
 
 Restore upstream's PTY, shell and window-change handling as login mode, add
 `exec` for login accounts, and keep Git mode unchanged:
