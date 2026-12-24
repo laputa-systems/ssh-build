@@ -11,4 +11,5 @@ StrictModes no
 PerSourcePenalties no
 MaxStartups 500:30:1000
 AcceptEnv LANG LC_* GIT_PROTOCOL
+SetEnv PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/laputa/bin
 Subsystem sftp internal-sftp
