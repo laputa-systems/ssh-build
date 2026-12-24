@@ -123,7 +123,9 @@ every restriction above, including refusing all subsystems.
   keepalive and the 60 s write deadline); one without is closed after 5 minutes.
 - **Not done:** no `utmp`/`wtmp`/`lastlog`, no PAM, no NSS (only flat files), no resource limits, no
   per-key options (`command=`, `from=`), no revocation without a restart, no `signal` requests.
-  Login mode runs on Linux only (the server refuses it elsewhere); it has not been run on the Asterinas kernel.
+  Login mode runs on Linux only (the server refuses it elsewhere). It also runs on Laputa's
+  Asterinas kernel; at `37b7b61cc` the refusals, the privilege drop and the terminal checks pass
+  ([phase 3](docs/interactive.md#3-login-mode-server-sshb-4)).
 
 ## Login-mode review record
 

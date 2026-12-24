@@ -7,7 +7,8 @@ way it consumes `llvm-prebuilt-musl`: a pinned URL and SHA-256 per
 architecture in a package definition.
 
 Status: phases 1 to 5 are implemented and exercised by `test/e2e-interactive.sh`.
-Login mode has not run on Asterinas (SSHB-4). Laputa has not adopted the archive (SSHB-7).
+Login mode passes on Linux and on Laputa's Asterinas kernel. Laputa ships the archive in place of
+Dropbear and the OpenSSH client; this repository still releases the OpenSSH client archive (SSHB-10).
 
 ## Starting point
 
@@ -32,7 +33,7 @@ One archive per target, `oxish-<version>-<triple>.tar.xz`, with:
 - `oxish-keygen` — host and user Ed25519 keys (replaces `dropbearkey` and
   `ssh-keygen -t ed25519` for these products).
 
-The OpenSSH archive keeps shipping until phase 6.
+The OpenSSH archive keeps shipping until SSHB-10 retires it.
 
 ## Phases
 
@@ -111,7 +112,23 @@ Implemented behavior:
 ### 3. Login-mode server (SSHB-4)
 
 Status: implemented in `vendor/oxish` (`--mode login`); see `README.md` for the configuration and
-`SECURITY.md` for the privilege model and what is not verified. Not yet run on Asterinas.
+`SECURITY.md` for the privilege model and what is not verified.
+
+Laputa's `ssh-login` guest case (`guest/asterinas/ssh-login`) ran the oxish 0.2.0 server and client from
+`release-14ef69a` over loopback TCP on 2026-12-23, on Linux 7.2.9 and on the Asterinas kernel
+`37b7b61cc` (`infra/asterinas/qualify.xsh -- ssh-login --backend both`). Every check passed on both:
+
+- an accounts file that others can write, or that names root, is refused at start;
+- an unknown key and a `root` login are refused;
+- `exec` has the account's exact uid, gid and supplementary groups and cannot regain root;
+- `exec` exit status and fatal signal reach the client;
+- the terminal is the session's controlling terminal, with the client's window size;
+- a window change reaches the session, and the interactive shell's exit status reaches the client.
+
+The kernel must contain the fork's `7fcd207a1` and `20f901216`. Without the first, `TIOCSWINSZ` sends no
+`SIGWINCH` and the client never learns of a resize. Without the second, a process whose last thread to exit is
+not its leader can deadlock while its children are reparented, and the guest hangs. Laputa's earlier pin
+`2c23992d3` lacked both and failed at the window change.
 
 Restore upstream's PTY, shell and window-change handling as login mode, add
 `exec` for login accounts, and keep Git mode unchanged:
@@ -160,7 +177,12 @@ Package the client, server, session helper and keygen in the `oxish` archive
 for all three targets, with manifests and `SHA256SUMS`, and qualify
 the client on macOS arm64 natively.
 
-### 6. Laputa consumes ssh-build; Dropbear removed (SSHB-7)
+### 6. Laputa consumes ssh-build; Dropbear removed
+
+Done in Laputa: `2ee447bd` replaced Dropbear with the `oxish` server package, and `52b5f572` installed the
+OxiSH client as `/usr/bin/ssh` and moved both to `release-14ef69a2`. The server drills passed on 2026-11-14
+with `release-ba4e5e2`; no full drill run is recorded for `release-14ef69a2`. XSH vendors `client/` since
+`ababa03f7`. Retiring the OpenSSH client archive is left (SSHB-10). The plan was:
 
 In Laputa: an `oxish` package pinned to the release archive (as
 `llvm-toolchain` pins `llvm-prebuilt-musl`); an xinit service for
