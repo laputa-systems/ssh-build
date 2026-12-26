@@ -165,9 +165,8 @@ grep -q '^|1|' "$oxish_home/.ssh/known_hosts" || fail "known_hosts is not hashed
     printf 'Host 127.0.0.1\n  IdentityFile %s\n' "$work/keys/rw"
     printf 'Host e2e\n  HostName 127.0.0.1\n  Port %s\n  User git\n  IdentityFile %s\n' "$port" "$work/keys/rw"
 } > "$oxish_home/.ssh/config"
-# git puts its exec path, which is /usr/bin in this build, before PATH; that would find a system ssh.
 og() {
-    env -i HOME="$oxish_home" GIT_EXEC_PATH="$git_dir" PATH="$oxish_home/bin:$git_dir:/usr/bin:/bin" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    env -i HOME="$oxish_home" PATH="$oxish_home/bin:$git_dir:/usr/bin:/bin" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
         GIT_TERMINAL_PROMPT=0 GIT_TRACE_PACKET="$work/trace-oxish.txt" "$git_dir/git" -c protocol.version=2 "$@"
 }
 for form in scp uri; do

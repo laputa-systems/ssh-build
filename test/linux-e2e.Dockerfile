@@ -2,10 +2,11 @@
 #
 # Run test/e2e-git.sh on the Linux bytes as an unprivileged user inside a build step (BuildKit
 # runs the step natively for the chosen --platform). Inputs are the built client and server
-# directories and the git-build directory fetched by scripts/fetch-git-build.sh:
+# directories and the git-build prefix, the parent of the bin directory that
+# scripts/fetch-git-build.sh prints:
 #   docker buildx build --platform linux/arm64 -f test/linux-e2e.Dockerfile \
 #     --build-arg SSH_DIR=dist/ssh/aarch64-unknown-linux-musl/bin --build-arg OXISH_DIR=dist/oxish/aarch64-unknown-linux-musl/bin \
-#     --build-arg GIT_DIR=<fetched git-build dir relative to the repository> .
+#     --build-arg GIT_DIR=<that prefix relative to the repository> .
 FROM oci.17166969.xyz/fleet/alpine@sha256:2d75a80170d9754876d0afe00242df944d95f78d69098c39b1651fcb5aa789c4
 
 ARG SSH_DIR
@@ -18,4 +19,4 @@ COPY --chown=tester ${GIT_DIR} /w/in/git
 COPY --chown=tester test/e2e-git.sh /w/test/e2e-git.sh
 USER tester
 WORKDIR /w
-RUN SSH_BIN_DIR=/w/in/ssh OXISH_BIN_DIR=/w/in/oxish GIT_BUILD_DIR=/w/in/git sh test/e2e-git.sh
+RUN SSH_BIN_DIR=/w/in/ssh OXISH_BIN_DIR=/w/in/oxish GIT_BUILD_DIR=/w/in/git/bin sh test/e2e-git.sh

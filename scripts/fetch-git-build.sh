@@ -32,7 +32,7 @@ want=$(jaq -r --arg t "$triple" '.assets[$t] // empty' "$lock")
 
 dest=$root_dir/.work/git-build/$tag/$triple
 asset=git-$git_version-$triple.tar.xz
-if [ ! -x "$dest/git" ]; then
+if [ ! -x "$dest/bin/git" ]; then
     stage=$root_dir/.work/git-build/$tag/stage-$triple
     rm -rf "$stage" "$dest"
     mkdir -p "$stage"
@@ -46,6 +46,6 @@ if [ ! -x "$dest/git" ]; then
     rm -rf "$stage"
 fi
 for program in git git-upload-pack git-receive-pack; do
-    [ -x "$dest/$program" ] || fail "$dest/$program is missing"
+    [ -x "$dest/bin/$program" ] || fail "$dest/bin/$program is missing"
 done
-echo "$dest"
+echo "$dest/bin"
