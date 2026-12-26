@@ -79,7 +79,7 @@ grep -q 'release-${{ github.sha }}' "$file" || { echo "audit 9: release tag is m
 check "9 tag release-\${{ github.sha }}"
 
 grep -q "git/refs" "$file" || { echo "audit 10: no tag-via-API step" >&2; exit 1; }
-grep -q 'sha=$GITHUB_SHA' "$file" || { echo "audit 10: tag is not pinned to the triggering commit" >&2; exit 1; }
+grep -Fq 'sha=$GITHUB_SHA' "$file" || { echo "audit 10: tag is not pinned to the triggering commit" >&2; exit 1; }
 check "10 tag created at the triggering commit via the API"
 
 grep -q "gh release create" "$file" || { echo "audit 11: no gh release create step" >&2; exit 1; }
@@ -96,8 +96,8 @@ create_line=$(grep -n "gh release create" "$file" | cut -d: -f1)
 test "$inventory_line" -lt "$create_line" || { echo "audit 12: inventory runs after publication" >&2; exit 1; }
 check "12 no partial releases"
 
-grep -q '.source_revision == $commit' "$file" || { echo "audit 13: manifests are not tied to the triggering commit" >&2; exit 1; }
-grep -q '.build_dirty == false' "$file" || { echo "audit 13: dirty builds are not refused" >&2; exit 1; }
+grep -Fq '.source_revision == $commit' "$file" || { echo "audit 13: manifests are not tied to the triggering commit" >&2; exit 1; }
+grep -Fq '.build_dirty == false' "$file" || { echo "audit 13: dirty builds are not refused" >&2; exit 1; }
 check "13 manifests name the triggering commit and a clean tree"
 
 grep -q "scripts/qualify-binaries.sh" "$file" || { echo "audit 14: Linux hardening is not qualified before publication" >&2; exit 1; }
