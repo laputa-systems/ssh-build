@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::{Read, Write};
 use std::ops::BitOr;
@@ -1070,7 +1070,7 @@ impl<L: Link> Sftp<L> {
         let mut write_at = start;
         let mut eof_at: Option<u64> = None;
         let mut retries: VecDeque<Flight> = VecDeque::new();
-        let mut ready: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+        let mut ready = HashMap::new();
         loop {
             while flights.len() < outstanding {
                 let flight = if let Some(retry) = retries.pop_front() {
