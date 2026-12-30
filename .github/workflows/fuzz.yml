@@ -2,7 +2,7 @@ name: fuzz
 
 on:
   pull_request:
-    paths-ignore: [AGENTS.md, TODO.md, docs/**, work/**]
+    paths-ignore: [AGENTS.md, TODO.md, docs/**, work/**, .github/workflows/fleet-policy.yml]
   push:
     branches: [master]
   schedule:
