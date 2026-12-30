@@ -1,0 +1,20 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/ssh-build",
+    "id": "SSHB-11"
+  },
+  "title": "No version output to name the installed build",
+  "priority": "P3",
+  "state": "open",
+  "problem": "`ssh -V` prints a version without the maintainer footer, and `oxish-server`, `oxish-session`, `scp`, `sftp`, `ssh-add`, `ssh-agent` and `ssh-keygen` refuse `--version`, so nothing on the command line says which build is installed. SSHB-10 retires the OpenSSH client archive, so the OxiSH commands come first. `oxish-session` is started by `oxish-server`; it may instead be exempt with that reason. Where: `patches/openssh/0001-owned-help-footer.patch`; `patches/oxish/0007-owned-help-footer.patch`; https://github.com/joshuarli/usr/blob/728d4a2b/dotfiles/base/.agents/standards/design-cli.md#owned-tools.",
+  "recommendation": "Print the name, the version and the source revision embedded at build time for `--version`, and end it with the maintainer footer once when stdout is a terminal. Keep the redirected output one plain line. Test both on a PTY and redirected.",
+  "done_when": [
+    "A PTY test and a redirected test cover the version output, and the next release prints it."
+  ],
+  "scope": [
+    "patches/openssh/0001-owned-help-footer.patch",
+    "patches/oxish/0007-owned-help-footer.patch"
+  ]
+}

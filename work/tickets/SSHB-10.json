@@ -1,0 +1,19 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/ssh-build",
+    "id": "SSHB-10"
+  },
+  "title": "Retire the OpenSSH client archive",
+  "priority": "P3",
+  "state": "open",
+  "problem": "ssh-build still builds and releases the OpenSSH 10.6p1 client archive. Three things keep it: Stuff (`fleet/policy/tools-lock.toml` `[tools.ssh]`, `fleet/policy/owned-tools.toml` and its published image) and usr (`tools/sync/sync_archive_tools.xsh`) install it; the oxish archive has no `ssh-agent` or `ssh-add`; and no record shows the OxiSH client qualified for daily use on macOS and Linux.",
+  "recommendation": "Decide whether an owned agent replaces `ssh-agent` and `ssh-add` or the platform's agent is enough. Record a daily-use qualification of the OxiSH client on macOS and Linux, move Stuff and usr to the oxish archive, then remove the OpenSSH build, its sources lock entry and its patches. Design: [phase 6](docs/interactive.md#6-laputa-consumes-ssh-build-dropbear-removed)",
+  "scope": [
+    "Dockerfile",
+    "Makefile",
+    "sources.lock.json",
+    "patches/openssh"
+  ]
+}

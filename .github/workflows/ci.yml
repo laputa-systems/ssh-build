@@ -2,6 +2,7 @@ name: test
 
 on:
   pull_request:
+    paths-ignore: [AGENTS.md, TODO.md, docs/**, work/**]
   push:
     branches: [master]
 
