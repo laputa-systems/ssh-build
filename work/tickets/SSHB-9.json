@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/ssh-build",
+    "id": "SSHB-9"
+  },
+  "title": "The OxiSH client cannot decrypt private keys",
+  "priority": "P3",
+  "state": "open",
+  "problem": "An encrypted OpenSSH key file works only while an ssh-agent holds it, and the oxish archive has no agent. Decryption needs bcrypt-pbkdf (Blowfish and SHA-512) and AES-256-CTR, and Graviola offers neither bcrypt-pbkdf nor CTR mode. Where: `client/src/auth.rs` (`load_key`).",
+  "recommendation": "Wait for a consumer that has no agent. Then add bcrypt-pbkdf and AES-256-CTR to the owned Graviola fork, not to this crate, and prompt on `/dev/tty` only when `BatchMode` is not set.",
+  "scope": [
+    "client/src/auth.rs"
+  ]
+}
