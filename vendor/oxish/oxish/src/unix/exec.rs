@@ -155,7 +155,7 @@ impl Process {
                 .env_clear()
                 .envs(command.env.iter().map(|(key, value)| (key, value)))
                 .current_dir(&command.cwd)
-                .stdin(Stdio::piped())
+                .stdin(if command.read_stdin { Stdio::piped() } else { Stdio::null() })
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .process_group(0)
@@ -165,7 +165,7 @@ impl Process {
             let group = child.id().and_then(|id| i32::try_from(id).ok()).and_then(Pid::from_raw);
             let missing = |name| io::Error::other(format!("spawned command has no {name}"));
             return Ok(Self {
-                stdin: Some(Stdin::Pipe(child.stdin.take().ok_or_else(|| missing("stdin"))?)),
+                stdin: child.stdin.take().map(Stdin::Pipe),
                 stdout: Some(Stdout::Pipe(child.stdout.take().ok_or_else(|| missing("stdout"))?)),
                 stderr: Some(child.stderr.take().ok_or_else(|| missing("stderr"))?),
                 child: Some(child),

@@ -337,6 +337,45 @@ async fn login_refuses_unknown_keys_and_wrong_accounts() {
 }
 
 #[tokio::test]
+async fn login_forced_exec_only_serves_the_exact_argv() {
+    let mut world = World::new(&["probe"]);
+    let exact = "/bin/echo $HOME receipt";
+    world.keys[0].1.public = format!("force-exec=\"{exact}\" {}", world.key("probe").public);
+    let (addr, _guard) = world.serve().await;
+    let key = &world.key("probe").path;
+    let run = ssh(addr, key, "probe", &[], exact, b"").await;
+    assert!(run.status.success(), "{}", run.stderr);
+    assert_eq!(run.stdout(), "$HOME receipt\n");
+    let wrong = make_key(world.dir.path(), "other");
+    assert!(!ssh(addr, &wrong.path, "probe", &[], exact, b"").await.status.success());
+    for (options, remote) in [
+        (&[][..], ""),
+        (&[], "/bin/echo $HOME changed"),
+        (&[], "/bin/echo $HOME receipt "),
+        (&[], "touch unexpected"),
+        (&["-tt"], exact),
+        (&["-s"], "sftp"),
+        (&["-W", "127.0.0.1:9"], ""),
+        (&["-o", "ExitOnForwardFailure=yes", "-R", "0:127.0.0.1:9"], exact),
+    ] {
+        let run = ssh(addr, key, "probe", options, remote, b"").await;
+        assert!(!run.status.success(), "accepted {options:?} {remote:?}");
+        assert!(run.stdout.is_empty(), "{}", run.stdout());
+    }
+    assert!(!world.home().join("unexpected").exists());
+}
+
+#[tokio::test]
+async fn login_forced_exec_discards_input() {
+    let mut world = World::new(&["probe"]);
+    world.keys[0].1.public = format!("force-exec=\"/bin/cat\" {}", world.key("probe").public);
+    let (addr, _guard) = world.serve().await;
+    let run = ssh(addr, &world.key("probe").path, "probe", &[], "/bin/cat", b"input").await;
+    assert!(run.status.success(), "{}", run.stderr);
+    assert!(run.stdout.is_empty());
+}
+
+#[tokio::test]
 async fn login_exec_returns_output_and_exit_status() {
     let world = World::new(&["alice"]);
     let (addr, _guard) = world.serve().await;

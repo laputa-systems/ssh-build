@@ -28,15 +28,32 @@ const MAX_ENV_VALUE_LEN: usize = 64;
 const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 const DEFAULT_SHELL: &str = "/bin/sh";
 
-/// The server-owned accounts file: one `name key` pair per line
+#[derive(Clone, Debug)]
+pub(crate) struct ForcedExec(String);
+
+impl ForcedExec {
+    pub(crate) fn parse(command: &str) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            command.starts_with('/') && command.len() <= 4096
+                && command.split(' ').all(|word| !word.is_empty()
+                    && word.bytes().all(|b| b.is_ascii_graphic() && b != b'"')),
+            "force-exec requires an absolute program and single-space separated ASCII arguments"
+        );
+        Ok(Self(command.to_owned()))
+    }
+}
+
+/// Server-owned login keys, optionally confined to one exact program invocation.
 ///
 /// Each non-comment line is an account name followed by one Ed25519 public key in
 /// `authorized_keys` syntax (`ssh-ed25519 AAAA… comment`), without options. An account may have
 /// several lines. The file has the same ownership and permission rules as an `authorized_keys`
-/// file, and a user's `~/.ssh` is never read.
+/// file, and a user's `~/.ssh` is never read. A dedicated one-key file may put
+/// `force-exec="/absolute/program arg"` between the name and key.
 #[derive(Debug)]
 pub struct LoginAccounts {
     accounts: BTreeMap<String, Vec<AuthorizedKey>>,
+    pub(crate) forced: Option<ForcedExec>,
 }
 
 impl LoginAccounts {
@@ -45,6 +62,7 @@ impl LoginAccounts {
         let contents = read_trusted_file(path, "accounts", false)?;
         let mut accounts = BTreeMap::<String, Vec<AuthorizedKey>>::new();
         let mut total = 0;
+        let mut forced = None;
         for (index, line) in contents.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -55,7 +73,14 @@ impl LoginAccounts {
                 anyhow::bail!("{}:{number}: expected an account name and a key", path.display());
             };
             anyhow::ensure!(valid_name(name), "{}:{number}: invalid account name", path.display());
-            let key = AuthorizedKey::from_str(key.trim(), provider)
+            let mut key = key.trim();
+            if let Some(rest) = key.strip_prefix("force-exec=\"") {
+                let (command, public) = rest.split_once("\" ").context("expected a quoted force-exec and key")?;
+                forced = Some(ForcedExec::parse(command)?);
+                key = public.trim_start();
+            }
+            anyhow::ensure!(forced.is_none() || total == 0, "force-exec requires a dedicated single-key accounts file");
+            let key = AuthorizedKey::from_str(key, provider)
                 .with_context(|| format!("{}:{number}: invalid key or unsupported option", path.display()))?;
             anyhow::ensure!(
                 *key.algorithm() == PublicKeyAlgorithm::Ed25519,
@@ -78,7 +103,7 @@ impl LoginAccounts {
             anyhow::ensure!(total <= MAX_ACCOUNT_KEYS, "{} has too many keys", path.display());
         }
         anyhow::ensure!(!accounts.is_empty(), "{} contains no accounts", path.display());
-        Ok(Self { accounts })
+        Ok(Self { accounts, forced })
     }
 
     pub(crate) fn keys_for(&self, name: &str) -> &[AuthorizedKey] {
@@ -272,6 +297,7 @@ impl LoginPolicy {
 /// What the session process needs to serve one login: the account and the environment rules
 #[derive(Clone, Debug)]
 pub struct LoginSession {
+    pub(crate) forced: Option<ForcedExec>,
     pub(crate) user: UserEntry,
     pub(crate) path: String,
     pub(crate) accept_locale: bool,
@@ -280,8 +306,9 @@ pub struct LoginSession {
 }
 
 impl LoginSession {
-    pub(crate) fn new(user: UserEntry, policy: &LoginPolicy, launcher: PathBuf) -> Self {
+    pub(crate) fn new(user: UserEntry, policy: &LoginPolicy, launcher: PathBuf, forced: Option<ForcedExec>) -> Self {
         Self {
+            forced,
             user,
             path: policy.path.clone(),
             accept_locale: policy.accept_locale,
@@ -314,6 +341,7 @@ impl LoginSession {
             "--locale".into(), bool_arg(self.accept_locale).into(),
             "--root".into(), bool_arg(self.allow_root).into(),
             "--launcher".into(), self.launcher.clone().into(),
+            "--access".into(), self.forced.as_ref().map_or("login", |cmd| cmd.0.as_str()).into(),
         ]
     }
 
@@ -352,13 +380,17 @@ impl LoginSession {
         let accept_locale = flag(&text(take("--locale")?, "--locale")?)?;
         let allow_root = flag(&text(take("--root")?, "--root")?)?;
         let launcher = PathBuf::from(take("--launcher")?);
+        let forced = match text(take("--access")?, "--access")?.as_str() {
+            "login" => None,
+            command => Some(ForcedExec::parse(command)?),
+        };
         anyhow::ensure!(values.is_empty(), "unknown login argument");
         anyhow::ensure!(valid_name(&user.name), "invalid account name");
         anyhow::ensure!(user.groups.first() == Some(&user.gid), "the primary group must come first");
         anyhow::ensure!(!path.is_empty() && !path.contains(['\0', '\n']), "invalid PATH");
         anyhow::ensure!(launcher.is_absolute(), "the launcher path must be absolute");
         user.check(allow_root)?;
-        Ok(Self { user, path, accept_locale, allow_root, launcher })
+        Ok(Self { user, path, accept_locale, allow_root, launcher, forced })
     }
 
     /// An SFTP engine for this account, which starts in its home directory
@@ -390,9 +422,25 @@ impl LoginSession {
 
     /// The program and arguments to run for a `shell` (no command) or an `exec` request
     ///
-    /// The command goes to the account's own shell with `-c`, as OpenSSH does; a login shell is
+    /// A forced invocation accepts only its exact request and runs directly with no input.
+    /// Otherwise the command goes to the account's own shell with `-c`; a login shell is
     /// started with a leading `-` in its `argv[0]`.
-    pub(crate) fn command(&self, command: Option<&[u8]>) -> LoginCommand {
+    pub(crate) fn command(&self, command: Option<&[u8]>) -> Option<LoginCommand> {
+        if let Some(fixed) = &self.forced {
+            if command? != fixed.0.as_bytes() {
+                return None;
+            }
+            let mut words = fixed.0.split(' ');
+            let program = words.next()?;
+            return Some(LoginCommand {
+                program: program.into(),
+                argv0: program.into(),
+                args: words.map(OsString::from).collect(),
+                read_stdin: false,
+                cwd: "/".into(),
+                env: self.environment(),
+            });
+        }
         let name = self.user.shell.file_name().unwrap_or_else(|| OsStr::new("sh"));
         let (argv0, args) = match command {
             Some(command) => (name.to_owned(), vec![OsString::from("-c"), OsString::from_vec(command.to_vec())]),
@@ -406,19 +454,21 @@ impl LoginSession {
             true => self.user.home.clone(),
             false => PathBuf::from("/"),
         };
-        LoginCommand {
+        Some(LoginCommand {
             program: self.user.shell.clone(),
+            read_stdin: true,
             argv0,
             args,
             cwd,
             env: self.environment(),
-        }
+        })
     }
 }
 
-/// A shell invocation ready to be spawned
+/// A login invocation ready to be spawned
 #[derive(Clone, Debug)]
 pub(crate) struct LoginCommand {
+    pub(crate) read_stdin: bool,
     pub(crate) program: PathBuf,
     pub(crate) argv0: OsString,
     pub(crate) args: Vec<OsString>,
@@ -464,6 +514,24 @@ mod tests {
         std::fs::write(&path, contents).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
         LoginAccounts::from_file(&path, DEFAULT_PROVIDER)
+    }
+
+    #[test]
+    fn forced_exec_requires_a_dedicated_key_and_fixed_argv() {
+        let line = format!("alice force-exec=\"/bin/echo ok\" {KEY}");
+        assert!(load(&line, 0o600).unwrap().forced.is_some());
+        for bad in [
+            format!("bob {OTHER}\n{line}"),
+            format!("{line}\nbob {OTHER}"),
+            format!("alice force-exec=\"\" {KEY}"),
+            format!("alice force-exec=\"echo ok\" {KEY}"),
+            format!("alice force-exec=\"/bin/echo  ok\" {KEY}"),
+            format!("alice force-exec=\"/bin/echo\tok\" {KEY}"),
+            format!("alice force-exec=\"/bin/echo ok {KEY}"),
+            format!("alice force-exec=\"/bin/echo\" command=\"id\" {KEY}"),
+        ] {
+            assert!(load(&bad, 0o600).is_err(), "accepted {bad:?}");
+        }
     }
 
     #[test]
@@ -592,7 +660,7 @@ mod tests {
             home: "/home/alice".into(),
             shell: "/bin/sh".into(),
         };
-        let session = LoginSession::new(user.clone(), &LoginPolicy::default(), "/usr/bin/oxish-session".into());
+        let session = LoginSession::new(user.clone(), &LoginPolicy::default(), "/usr/bin/oxish-session".into(), None);
         let args = session.to_args();
         assert_eq!(args[0], "login");
         let parsed = LoginSession::from_args(args[1..].iter().cloned()).unwrap();
@@ -611,7 +679,7 @@ mod tests {
         assert!(LoginSession::from_args(unknown).is_err());
 
         let root = UserEntry { uid: 0, gid: 0, groups: vec![0], ..user };
-        let args = LoginSession::new(root, &LoginPolicy::default(), "/x".into()).to_args();
+        let args = LoginSession::new(root, &LoginPolicy::default(), "/x".into(), None).to_args();
         assert!(LoginSession::from_args(args[1..].iter().cloned()).is_err());
     }
 
@@ -626,10 +694,10 @@ mod tests {
             shell: "/bin/sh".into(),
         };
         let mut policy = LoginPolicy::default();
-        let off = LoginSession::new(user.clone(), &policy, "/x".into());
+        let off = LoginSession::new(user.clone(), &policy, "/x".into(), None);
         assert!(!off.accepts_env("LANG", "C.UTF-8"));
         policy.accept_locale = true;
-        let on = LoginSession::new(user, &policy, "/x".into());
+        let on = LoginSession::new(user, &policy, "/x".into(), None);
         assert!(on.accepts_env("LANG", "C.UTF-8"));
         assert!(on.accepts_env("LC_ALL", "en_US.UTF-8"));
         for (name, value) in [

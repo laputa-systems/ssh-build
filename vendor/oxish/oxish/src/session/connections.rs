@@ -215,6 +215,8 @@ impl Channels {
         };
 
         let accepted = match request.r#type {
+            ChannelRequestType::Exec(exec) => channel.start_login(login, Some(exec.command), &processes),
+            _ if login.forced.is_some() => false,
             ChannelRequestType::PtyReq(req) => match (&channel.run, &channel.terminal) {
                 (Run::Idle, None) if valid_term(&req.term) => {
                     channel.terminal = Some(req.into_owned());
@@ -239,7 +241,6 @@ impl Channels {
                 }
             }
             ChannelRequestType::Shell => channel.start_login(login, None, &processes),
-            ChannelRequestType::Exec(exec) => channel.start_login(login, Some(exec.command), &processes),
             ChannelRequestType::Subsystem(subsystem) => channel.start_sftp(login, &subsystem, &processes),
             ChannelRequestType::WindowChange(size) => channel.change_window(&size),
             other => {
@@ -487,7 +488,7 @@ impl Channel {
             return false;
         };
 
-        let mut spec = login.command(command);
+        let Some(mut spec) = login.command(command) else { return false };
         if let Some(terminal) = &self.terminal {
             if !terminal.term.is_empty() {
                 spec.env.push(("TERM".into(), terminal.term.as_ref().into()));
@@ -1214,6 +1215,33 @@ mod tests {
             MAX_PROCESSES,
             "shutdown must wait for every stopping command"
         );
+    }
+
+    #[test]
+    fn forced_exec_rejects_agent_x11_and_client_environment() {
+        use crate::login::{ForcedExec, LoginPolicy, UserEntry};
+        let user = UserEntry {
+            name: "probe".into(), uid: 1001, gid: 100, groups: vec![100],
+            home: "/home/probe".into(), shell: "/bin/sh".into(),
+        };
+        let mut policy = LoginPolicy::default();
+        policy.accept_locale = true;
+        let forced = ForcedExec::parse("/bin/echo ok").unwrap();
+        let login = LoginSession::new(user, &policy, "/bin/oxish-session".into(), Some(forced));
+        let mut channels = Channels::default();
+        let mut write = WriteState::new(DEFAULT_PROVIDER.secure_random());
+        channels.open(open(0, 32768), &mut write).unwrap();
+        for request in [
+            ChannelRequestType::AuthAgentReq,
+            ChannelRequestType::Unknown("x11-req"),
+            ChannelRequestType::Env(Env { name: "LANG", value: "C" }),
+        ] {
+            let offset = write.buffered().len();
+            let packet = ChannelRequest { recipient_channel: 0, r#type: request, want_reply: true };
+            channels.request_login(packet, &mut write, &login).unwrap();
+            // The unencrypted packet starts with a four-byte length and a padding length.
+            assert_eq!(write.buffered()[offset + 5], u8::from(proto::MessageType::ChannelFailure));
+        }
     }
 
     #[test]

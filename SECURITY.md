@@ -36,7 +36,7 @@ than switched off.
 ## Login mode
 
 `oxish-server --mode login` is a second, separate mode. It authenticates Ed25519 keys from a
-server-owned accounts file (account name and key per line; never `~/.ssh`) and gives the account its
+server-owned accounts file (never `~/.ssh`) and by default gives the account its
 own login shell: `pty-req`, `shell`, `exec` (`shell -c COMMAND`, with or without a terminal),
 `window-change`, a fixed environment and exit status or signal, and the `sftp` subsystem (below).
 Forwarding, agent, X11, every other subsystem and any other request are refused. Git mode keeps
@@ -83,8 +83,14 @@ every restriction above, including refusing all subsystems.
 - **Pre-authentication code runs as root** in the listener when it is started as root: key
   exchange, packet parsing and authentication are not isolated from root. That is the main reason
   to treat login mode as experimental; an unprivileged pre-authentication process is future work.
-- **Client-supplied commands.** An `exec` string reaches the account's own shell as `-c COMMAND`
-  with the account's rights, exactly as in OpenSSH; there is no forced command and no restriction.
+- **Dedicated key.** A `force-exec` file admits one key and one exact command. Each
+  channel rejects every request except a matching exec. The session executes the
+  configured argv directly after the identity check, with no terminal, client
+  environment or client input. The key holder can repeat the invocation. Choose
+  a program safe to repeat and protect it and its inputs from account writes.
+  This policy does not sandbox the program or confer permission to inspect PID 1.
+- **Ordinary client-supplied commands.** An `exec` string reaches the account's own shell as `-c COMMAND`
+  with the account's rights, exactly as in OpenSSH.
   The environment is `TERM` (with a terminal, plain terminfo characters only, at most 64),
   `HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH` from `--login-path`, and with `--accept-locale`
   `LANG` and `LC_*` (at most 16, 64 plain characters each). Everything else a client sends is dropped.
