@@ -313,7 +313,7 @@ impl Server {
                 }
                 Ok(args)
             }
-            Mode::Login { policy, .. } => {
+            Mode::Login { policy, accounts } => {
                 let (database, name, session) = (policy.database(), user.to_owned(), self.session.clone());
                 // A root listener executes this binary: check it again at every login, not only at startup.
                 let entry = tokio::task::spawn_blocking(move || {
@@ -324,7 +324,7 @@ impl Server {
                 .context("user lookup was interrupted")?
                 .context("cannot resolve the account")?;
                 entry.check(policy.allow_root).context("account may not log in")?;
-                Ok(LoginSession::new(entry, policy, self.session.clone()).to_args())
+                Ok(LoginSession::new(entry, policy, self.session.clone(), accounts.forced.clone()).to_args())
             }
         }
     }

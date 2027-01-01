@@ -179,11 +179,27 @@ alice      ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... alice@phone
 bob        ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... bob@desk
 ```
 
+For a dedicated collector, give the listener an accounts file with exactly one key.
+Put the fixed invocation between the name and the key, for example
+
+```
+probe force-exec="/usr/local/bin/report -- summary" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...
+```
+
+The program must have an absolute path. Separate arguments with one ASCII space.
+Use printable ASCII excluding double quotes, up to 4096 bytes in total. There is
+no quoting, escaping or expansion inside the invocation. Keep secrets out of it.
+The SSH client must request those exact bytes. The server runs its configured
+argument vector directly as the account in `/` with standard input from
+`/dev/null`. Shell, PTY, environment changes, SFTP and forwarding are refused.
+Use a trusted executable with trusted inputs and a dedicated unprivileged account.
+Deploy the matching server and session binaries together.
+
 The server never reads `~/.ssh`. The accounts file and its directory must be owned by the server
 user (root, when it runs as root) and not writable by others; a symlink, a bad line, an option, a
 duplicate key or a missing `passwd` entry stops startup. Each account is resolved at login in the
 flat files `--passwd-file` (default `/etc/passwd`) and `--group-file` (default `/etc/group`); there
-is no NSS. The account's own login shell from `passwd` runs the session: `shell` and `pty-req` start
+is no NSS. For ordinary accounts the login shell from `passwd` runs the session. `shell` and `pty-req` start
 it as a login shell (`argv[0]` begins with `-`), `exec` runs `shell -c COMMAND` exactly as OpenSSH
 does, with or without a terminal. `window-change`, `exit-status`, `exit-signal` and EOF work as in
 OpenSSH. Port forwarding, agent and X11 forwarding, subsystems other than `sftp` and other `env`

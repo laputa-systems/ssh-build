@@ -1,0 +1,385 @@
+diff --git a/oxish/src/login.rs b/oxish/src/login.rs
+index af6dffd56f715a877c244f593419571abd6ce374..c38cb3d5a3f5ad985b5da107209a7e31ec4e7726 100644
+--- a/oxish/src/login.rs
++++ b/oxish/src/login.rs
+@@ -28,15 +28,32 @@ const MAX_ENV_VALUE_LEN: usize = 64;
+ const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
+ const DEFAULT_SHELL: &str = "/bin/sh";
+
+-/// The server-owned accounts file: one `name key` pair per line
++#[derive(Clone, Debug)]
++pub(crate) struct ForcedExec(String);
++
++impl ForcedExec {
++    pub(crate) fn parse(command: &str) -> anyhow::Result<Self> {
++        anyhow::ensure!(
++            command.starts_with('/') && command.len() <= 4096
++                && command.split(' ').all(|word| !word.is_empty()
++                    && word.bytes().all(|b| b.is_ascii_graphic() && b != b'"')),
++            "force-exec requires an absolute program and single-space separated ASCII arguments"
++        );
++        Ok(Self(command.to_owned()))
++    }
++}
++
++/// Server-owned login keys, optionally confined to one exact program invocation.
+ ///
+ /// Each non-comment line is an account name followed by one Ed25519 public key in
+ /// `authorized_keys` syntax (`ssh-ed25519 AAAA… comment`), without options. An account may have
+ /// several lines. The file has the same ownership and permission rules as an `authorized_keys`
+-/// file, and a user's `~/.ssh` is never read.
++/// file, and a user's `~/.ssh` is never read. A dedicated one-key file may put
++/// `force-exec="/absolute/program arg"` between the name and key.
+ #[derive(Debug)]
+ pub struct LoginAccounts {
+     accounts: BTreeMap<String, Vec<AuthorizedKey>>,
++    pub(crate) forced: Option<ForcedExec>,
+ }
+
+ impl LoginAccounts {
+@@ -45,6 +62,7 @@ impl LoginAccounts {
+         let contents = read_trusted_file(path, "accounts", false)?;
+         let mut accounts = BTreeMap::<String, Vec<AuthorizedKey>>::new();
+         let mut total = 0;
++        let mut forced = None;
+         for (index, line) in contents.lines().enumerate() {
+             let line = line.trim();
+             if line.is_empty() || line.starts_with('#') {
+@@ -55,7 +73,14 @@ impl LoginAccounts {
+                 anyhow::bail!("{}:{number}: expected an account name and a key", path.display());
+             };
+             anyhow::ensure!(valid_name(name), "{}:{number}: invalid account name", path.display());
+-            let key = AuthorizedKey::from_str(key.trim(), provider)
++            let mut key = key.trim();
++            if let Some(rest) = key.strip_prefix("force-exec=\"") {
++                let (command, public) = rest.split_once("\" ").context("expected a quoted force-exec and key")?;
++                forced = Some(ForcedExec::parse(command)?);
++                key = public.trim_start();
++            }
++            anyhow::ensure!(forced.is_none() || total == 0, "force-exec requires a dedicated single-key accounts file");
++            let key = AuthorizedKey::from_str(key, provider)
+                 .with_context(|| format!("{}:{number}: invalid key or unsupported option", path.display()))?;
+             anyhow::ensure!(
+                 *key.algorithm() == PublicKeyAlgorithm::Ed25519,
+@@ -78,7 +103,7 @@ impl LoginAccounts {
+             anyhow::ensure!(total <= MAX_ACCOUNT_KEYS, "{} has too many keys", path.display());
+         }
+         anyhow::ensure!(!accounts.is_empty(), "{} contains no accounts", path.display());
+-        Ok(Self { accounts })
++        Ok(Self { accounts, forced })
+     }
+
+     pub(crate) fn keys_for(&self, name: &str) -> &[AuthorizedKey] {
+@@ -272,6 +297,7 @@ impl LoginPolicy {
+ /// What the session process needs to serve one login: the account and the environment rules
+ #[derive(Clone, Debug)]
+ pub struct LoginSession {
++    pub(crate) forced: Option<ForcedExec>,
+     pub(crate) user: UserEntry,
+     pub(crate) path: String,
+     pub(crate) accept_locale: bool,
+@@ -280,8 +306,9 @@ pub struct LoginSession {
+ }
+
+ impl LoginSession {
+-    pub(crate) fn new(user: UserEntry, policy: &LoginPolicy, launcher: PathBuf) -> Self {
++    pub(crate) fn new(user: UserEntry, policy: &LoginPolicy, launcher: PathBuf, forced: Option<ForcedExec>) -> Self {
+         Self {
++            forced,
+             user,
+             path: policy.path.clone(),
+             accept_locale: policy.accept_locale,
+@@ -314,6 +341,7 @@ impl LoginSession {
+             "--locale".into(), bool_arg(self.accept_locale).into(),
+             "--root".into(), bool_arg(self.allow_root).into(),
+             "--launcher".into(), self.launcher.clone().into(),
++            "--access".into(), self.forced.as_ref().map_or("login", |cmd| cmd.0.as_str()).into(),
+         ]
+     }
+
+@@ -352,13 +380,17 @@ impl LoginSession {
+         let accept_locale = flag(&text(take("--locale")?, "--locale")?)?;
+         let allow_root = flag(&text(take("--root")?, "--root")?)?;
+         let launcher = PathBuf::from(take("--launcher")?);
++        let forced = match text(take("--access")?, "--access")?.as_str() {
++            "login" => None,
++            command => Some(ForcedExec::parse(command)?),
++        };
+         anyhow::ensure!(values.is_empty(), "unknown login argument");
+         anyhow::ensure!(valid_name(&user.name), "invalid account name");
+         anyhow::ensure!(user.groups.first() == Some(&user.gid), "the primary group must come first");
+         anyhow::ensure!(!path.is_empty() && !path.contains(['\0', '\n']), "invalid PATH");
+         anyhow::ensure!(launcher.is_absolute(), "the launcher path must be absolute");
+         user.check(allow_root)?;
+-        Ok(Self { user, path, accept_locale, allow_root, launcher })
++        Ok(Self { user, path, accept_locale, allow_root, launcher, forced })
+     }
+
+     /// An SFTP engine for this account, which starts in its home directory
+@@ -390,9 +422,25 @@ impl LoginSession {
+
+     /// The program and arguments to run for a `shell` (no command) or an `exec` request
+     ///
+-    /// The command goes to the account's own shell with `-c`, as OpenSSH does; a login shell is
++    /// A forced invocation accepts only its exact request and runs directly with no input.
++    /// Otherwise the command goes to the account's own shell with `-c`; a login shell is
+     /// started with a leading `-` in its `argv[0]`.
+-    pub(crate) fn command(&self, command: Option<&[u8]>) -> LoginCommand {
++    pub(crate) fn command(&self, command: Option<&[u8]>) -> Option<LoginCommand> {
++        if let Some(fixed) = &self.forced {
++            if command? != fixed.0.as_bytes() {
++                return None;
++            }
++            let mut words = fixed.0.split(' ');
++            let program = words.next()?;
++            return Some(LoginCommand {
++                program: program.into(),
++                argv0: program.into(),
++                args: words.map(OsString::from).collect(),
++                read_stdin: false,
++                cwd: "/".into(),
++                env: self.environment(),
++            });
++        }
+         let name = self.user.shell.file_name().unwrap_or_else(|| OsStr::new("sh"));
+         let (argv0, args) = match command {
+             Some(command) => (name.to_owned(), vec![OsString::from("-c"), OsString::from_vec(command.to_vec())]),
+@@ -406,19 +454,21 @@ impl LoginSession {
+             true => self.user.home.clone(),
+             false => PathBuf::from("/"),
+         };
+-        LoginCommand {
++        Some(LoginCommand {
+             program: self.user.shell.clone(),
++            read_stdin: true,
+             argv0,
+             args,
+             cwd,
+             env: self.environment(),
+-        }
++        })
+     }
+ }
+
+-/// A shell invocation ready to be spawned
++/// A login invocation ready to be spawned
+ #[derive(Clone, Debug)]
+ pub(crate) struct LoginCommand {
++    pub(crate) read_stdin: bool,
+     pub(crate) program: PathBuf,
+     pub(crate) argv0: OsString,
+     pub(crate) args: Vec<OsString>,
+@@ -466,6 +516,24 @@ mod tests {
+         LoginAccounts::from_file(&path, DEFAULT_PROVIDER)
+     }
+
++    #[test]
++    fn forced_exec_requires_a_dedicated_key_and_fixed_argv() {
++        let line = format!("alice force-exec=\"/bin/echo ok\" {KEY}");
++        assert!(load(&line, 0o600).unwrap().forced.is_some());
++        for bad in [
++            format!("bob {OTHER}\n{line}"),
++            format!("{line}\nbob {OTHER}"),
++            format!("alice force-exec=\"\" {KEY}"),
++            format!("alice force-exec=\"echo ok\" {KEY}"),
++            format!("alice force-exec=\"/bin/echo  ok\" {KEY}"),
++            format!("alice force-exec=\"/bin/echo\tok\" {KEY}"),
++            format!("alice force-exec=\"/bin/echo ok {KEY}"),
++            format!("alice force-exec=\"/bin/echo\" command=\"id\" {KEY}"),
++        ] {
++            assert!(load(&bad, 0o600).is_err(), "accepted {bad:?}");
++        }
++    }
++
+     #[test]
+     fn accounts_file_is_strict() {
+         let good = format!("# comment\n\nalice {KEY}\nalice {OTHER}\nbob.b-1 {KEY}\n");
+@@ -592,7 +660,7 @@ mod tests {
+             home: "/home/alice".into(),
+             shell: "/bin/sh".into(),
+         };
+-        let session = LoginSession::new(user.clone(), &LoginPolicy::default(), "/usr/bin/oxish-session".into());
++        let session = LoginSession::new(user.clone(), &LoginPolicy::default(), "/usr/bin/oxish-session".into(), None);
+         let args = session.to_args();
+         assert_eq!(args[0], "login");
+         let parsed = LoginSession::from_args(args[1..].iter().cloned()).unwrap();
+@@ -611,7 +679,7 @@ mod tests {
+         assert!(LoginSession::from_args(unknown).is_err());
+
+         let root = UserEntry { uid: 0, gid: 0, groups: vec![0], ..user };
+-        let args = LoginSession::new(root, &LoginPolicy::default(), "/x".into()).to_args();
++        let args = LoginSession::new(root, &LoginPolicy::default(), "/x".into(), None).to_args();
+         assert!(LoginSession::from_args(args[1..].iter().cloned()).is_err());
+     }
+
+@@ -626,10 +694,10 @@ mod tests {
+             shell: "/bin/sh".into(),
+         };
+         let mut policy = LoginPolicy::default();
+-        let off = LoginSession::new(user.clone(), &policy, "/x".into());
++        let off = LoginSession::new(user.clone(), &policy, "/x".into(), None);
+         assert!(!off.accepts_env("LANG", "C.UTF-8"));
+         policy.accept_locale = true;
+-        let on = LoginSession::new(user, &policy, "/x".into());
++        let on = LoginSession::new(user, &policy, "/x".into(), None);
+         assert!(on.accepts_env("LANG", "C.UTF-8"));
+         assert!(on.accepts_env("LC_ALL", "en_US.UTF-8"));
+         for (name, value) in [
+diff --git a/oxish/src/login_tests.rs b/oxish/src/login_tests.rs
+index 0e1c4ad0fd8d5d27c3fafb42f50cb229be71d5d7..35988c92186b1cb5a58ba47377bbac3659070e5f 100644
+--- a/oxish/src/login_tests.rs
++++ b/oxish/src/login_tests.rs
+@@ -336,6 +336,45 @@ async fn login_refuses_unknown_keys_and_wrong_accounts() {
+     }
+ }
+
++#[tokio::test]
++async fn login_forced_exec_only_serves_the_exact_argv() {
++    let mut world = World::new(&["probe"]);
++    let exact = "/bin/echo $HOME receipt";
++    world.keys[0].1.public = format!("force-exec=\"{exact}\" {}", world.key("probe").public);
++    let (addr, _guard) = world.serve().await;
++    let key = &world.key("probe").path;
++    let run = ssh(addr, key, "probe", &[], exact, b"").await;
++    assert!(run.status.success(), "{}", run.stderr);
++    assert_eq!(run.stdout(), "$HOME receipt\n");
++    let wrong = make_key(world.dir.path(), "other");
++    assert!(!ssh(addr, &wrong.path, "probe", &[], exact, b"").await.status.success());
++    for (options, remote) in [
++        (&[][..], ""),
++        (&[], "/bin/echo $HOME changed"),
++        (&[], "/bin/echo $HOME receipt "),
++        (&[], "touch unexpected"),
++        (&["-tt"], exact),
++        (&["-s"], "sftp"),
++        (&["-W", "127.0.0.1:9"], ""),
++        (&["-o", "ExitOnForwardFailure=yes", "-R", "0:127.0.0.1:9"], exact),
++    ] {
++        let run = ssh(addr, key, "probe", options, remote, b"").await;
++        assert!(!run.status.success(), "accepted {options:?} {remote:?}");
++        assert!(run.stdout.is_empty(), "{}", run.stdout());
++    }
++    assert!(!world.home().join("unexpected").exists());
++}
++
++#[tokio::test]
++async fn login_forced_exec_discards_input() {
++    let mut world = World::new(&["probe"]);
++    world.keys[0].1.public = format!("force-exec=\"/bin/cat\" {}", world.key("probe").public);
++    let (addr, _guard) = world.serve().await;
++    let run = ssh(addr, &world.key("probe").path, "probe", &[], "/bin/cat", b"input").await;
++    assert!(run.status.success(), "{}", run.stderr);
++    assert!(run.stdout.is_empty());
++}
++
+ #[tokio::test]
+ async fn login_exec_returns_output_and_exit_status() {
+     let world = World::new(&["alice"]);
+diff --git a/oxish/src/server.rs b/oxish/src/server.rs
+index 8ab666cac927830d155d6865b0465ce3a46dd19e..c9332798c5a2b6716095ce83459c3aab775b6dd8 100644
+--- a/oxish/src/server.rs
++++ b/oxish/src/server.rs
+@@ -313,7 +313,7 @@ impl Server {
+                 }
+                 Ok(args)
+             }
+-            Mode::Login { policy, .. } => {
++            Mode::Login { policy, accounts } => {
+                 let (database, name, session) = (policy.database(), user.to_owned(), self.session.clone());
+                 // A root listener executes this binary: check it again at every login, not only at startup.
+                 let entry = tokio::task::spawn_blocking(move || {
+@@ -324,7 +324,7 @@ impl Server {
+                 .context("user lookup was interrupted")?
+                 .context("cannot resolve the account")?;
+                 entry.check(policy.allow_root).context("account may not log in")?;
+-                Ok(LoginSession::new(entry, policy, self.session.clone()).to_args())
++                Ok(LoginSession::new(entry, policy, self.session.clone(), accounts.forced.clone()).to_args())
+             }
+         }
+     }
+diff --git a/oxish/src/session/connections.rs b/oxish/src/session/connections.rs
+index 5c2ce8af8a1f6af0d79a5b13103d9498e603cd89..45289cfe8bfbb23085e751186ab3da9cf4fe021e 100644
+--- a/oxish/src/session/connections.rs
++++ b/oxish/src/session/connections.rs
+@@ -215,6 +215,8 @@ impl Channels {
+         };
+
+         let accepted = match request.r#type {
++            ChannelRequestType::Exec(exec) => channel.start_login(login, Some(exec.command), &processes),
++            _ if login.forced.is_some() => false,
+             ChannelRequestType::PtyReq(req) => match (&channel.run, &channel.terminal) {
+                 (Run::Idle, None) if valid_term(&req.term) => {
+                     channel.terminal = Some(req.into_owned());
+@@ -239,7 +241,6 @@ impl Channels {
+                 }
+             }
+             ChannelRequestType::Shell => channel.start_login(login, None, &processes),
+-            ChannelRequestType::Exec(exec) => channel.start_login(login, Some(exec.command), &processes),
+             ChannelRequestType::Subsystem(subsystem) => channel.start_sftp(login, &subsystem, &processes),
+             ChannelRequestType::WindowChange(size) => channel.change_window(&size),
+             other => {
+@@ -487,7 +488,7 @@ impl Channel {
+             return false;
+         };
+
+-        let mut spec = login.command(command);
++        let Some(mut spec) = login.command(command) else { return false };
+         if let Some(terminal) = &self.terminal {
+             if !terminal.term.is_empty() {
+                 spec.env.push(("TERM".into(), terminal.term.as_ref().into()));
+@@ -1216,6 +1217,33 @@ mod tests {
+         );
+     }
+
++    #[test]
++    fn forced_exec_rejects_agent_x11_and_client_environment() {
++        use crate::login::{ForcedExec, LoginPolicy, UserEntry};
++        let user = UserEntry {
++            name: "probe".into(), uid: 1001, gid: 100, groups: vec![100],
++            home: "/home/probe".into(), shell: "/bin/sh".into(),
++        };
++        let mut policy = LoginPolicy::default();
++        policy.accept_locale = true;
++        let forced = ForcedExec::parse("/bin/echo ok").unwrap();
++        let login = LoginSession::new(user, &policy, "/bin/oxish-session".into(), Some(forced));
++        let mut channels = Channels::default();
++        let mut write = WriteState::new(DEFAULT_PROVIDER.secure_random());
++        channels.open(open(0, 32768), &mut write).unwrap();
++        for request in [
++            ChannelRequestType::AuthAgentReq,
++            ChannelRequestType::Unknown("x11-req"),
++            ChannelRequestType::Env(Env { name: "LANG", value: "C" }),
++        ] {
++            let offset = write.buffered().len();
++            let packet = ChannelRequest { recipient_channel: 0, r#type: request, want_reply: true };
++            channels.request_login(packet, &mut write, &login).unwrap();
++            // The unencrypted packet starts with a four-byte length and a padding length.
++            assert_eq!(write.buffered()[offset + 5], u8::from(proto::MessageType::ChannelFailure));
++        }
++    }
++
+     #[test]
+     fn channels_are_never_given_a_bigger_packet_size_than_the_peer_allows() {
+         let mut write = WriteState::new(DEFAULT_PROVIDER.secure_random());
+diff --git a/oxish/src/unix/exec.rs b/oxish/src/unix/exec.rs
+index 7969c6ff1eacec24467f685f3dd3bbc5b031d85b..1f1e4fb47a07a3532d64d525127a41370b67bd49 100644
+--- a/oxish/src/unix/exec.rs
++++ b/oxish/src/unix/exec.rs
+@@ -155,7 +155,7 @@ impl Process {
+                 .env_clear()
+                 .envs(command.env.iter().map(|(key, value)| (key, value)))
+                 .current_dir(&command.cwd)
+-                .stdin(Stdio::piped())
++                .stdin(if command.read_stdin { Stdio::piped() } else { Stdio::null() })
+                 .stdout(Stdio::piped())
+                 .stderr(Stdio::piped())
+                 .process_group(0)
+@@ -165,7 +165,7 @@ impl Process {
+             let group = child.id().and_then(|id| i32::try_from(id).ok()).and_then(Pid::from_raw);
+             let missing = |name| io::Error::other(format!("spawned command has no {name}"));
+             return Ok(Self {
+-                stdin: Some(Stdin::Pipe(child.stdin.take().ok_or_else(|| missing("stdin"))?)),
++                stdin: child.stdin.take().map(Stdin::Pipe),
+                 stdout: Some(Stdout::Pipe(child.stdout.take().ok_or_else(|| missing("stdout"))?)),
+                 stderr: Some(child.stderr.take().ok_or_else(|| missing("stderr"))?),
+                 child: Some(child),
