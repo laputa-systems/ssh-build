@@ -1,10 +1,10 @@
 {
   "repo": "laputa-systems/git-build",
-  "tag": "release-1fb0febb17073cf3fdd712c575aa1eb3a5404f91",
-  "git_version": "2.56.0",
+  "tag": "release-1b8bfcc292d62f7238572bd54a50c4ae178d6b14",
+  "git_version": "2.98.0",
   "assets": {
-    "aarch64-apple-darwin": "3760c7d2722393d4fc9a9c02674174490cfc4b79247b1fd9a2a99fc5f16c10bb",
-    "aarch64-unknown-linux-musl": "ae7e49a14188e979e3b3d370c4db11e839086d29eede524ea258a9c703dea836",
-    "x86_64-unknown-linux-musl": "192750864adf81f22707f8c15ed823e79cd3cd4729da7f9cc8e549c47fd34196"
+    "aarch64-apple-darwin": "c54400f8d04abc847c70400c1f8f8aee1da385e87368fd3a70d1c3345a7160fa",
+    "aarch64-unknown-linux-musl": "872d0065d241937cf7c0e27fe8111620d1d95f902d8a1d33d268dfb007ab9a93",
+    "x86_64-unknown-linux-musl": "116bded40bb65d8cec8ea7fd8480b44a2529155824e1b5205c7a306996359458"
   }
 }
